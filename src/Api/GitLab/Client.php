@@ -2,7 +2,9 @@
 
 namespace mglaman\DrupalOrg\GitLab;
 
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\Utils;
 use GuzzleRetry\GuzzleRetryMiddleware;
@@ -13,7 +15,14 @@ class Client
 {
     public const API_URL = 'https://git.drupalcode.org/api/v4/';
 
+    private const DEFAULT_HEADERS = [
+        'User-Agent' => 'DrupalOrgCli/0.0.1',
+        'Accept' => 'application/json',
+    ];
+
     private \GuzzleHttp\Client $client;
+
+    private bool $sendsToken = false;
 
     /**
      * @param \GuzzleHttp\HandlerStack|null $handler
@@ -29,14 +38,12 @@ class Client
             'default_retry_multiplier' => 1.5,
         ]), 'retry');
 
-        $headers = [
-            'User-Agent' => 'DrupalOrgCli/0.0.1',
-            'Accept' => 'application/json',
-        ];
+        $headers = self::DEFAULT_HEADERS;
 
         $token = self::resolveToken();
         if ($token !== null) {
             $headers['Authorization'] = 'Bearer ' . $token;
+            $this->sendsToken = true;
         }
 
         $this->client = new \GuzzleHttp\Client([
@@ -88,6 +95,25 @@ class Client
     }
 
     /**
+     * Fetches every note at a notes endpoint, oldest first, page by page.
+     *
+     * @return \stdClass[]
+     * @throws \Exception
+     */
+    private function getAllNotes(string $path): array
+    {
+        $notes = [];
+        $page = 1;
+        do {
+            $result = $this->get($path, ['per_page' => 100, 'page' => $page, 'sort' => 'asc', 'order_by' => 'created_at']);
+            $batch = is_array($result) ? $result : [];
+            $notes = [...$notes, ...$batch];
+            $page++;
+        } while (count($batch) === 100);
+        return $notes;
+    }
+
+    /**
      * @param array<string, mixed> $body
      * @throws \Exception
      */
@@ -122,6 +148,55 @@ class Client
     }
 
     /**
+     * POST /projects/{path}/issues
+     *
+     * Creates a GitLab issue (work item) in a project. Labels are sent as a
+     * comma-separated list, as the API expects. Without a description, GitLab
+     * fills in the project's Default issue template, if it has one.
+     *
+     * @param string[] $labels
+     * @throws \Exception
+     */
+    public function createIssue(string $projectPath, string $title, string $description, array $labels = [], bool $confidential = false): \stdClass
+    {
+        $body = ['title' => $title];
+        if ($description !== '') {
+            $body['description'] = $description;
+        }
+        if ($labels !== []) {
+            $body['labels'] = implode(',', $labels);
+        }
+        if ($confidential) {
+            $body['confidential'] = true;
+        }
+        /** @var \stdClass $result */
+        $result = $this->post('projects/' . urlencode($projectPath) . '/issues', $body);
+        return $result;
+    }
+
+    /**
+     * POST /projects/{id}/issues/{iid}/links
+     *
+     * The links endpoint only accepts numeric project IDs. A URL-encoded
+     * project path returns "404 Project Not Found".
+     *
+     * @throws \Exception
+     */
+    public function postIssueLink(int $projectId, int $iid, int $targetProjectId, int $targetIid, IssueLinkType $linkType): \stdClass
+    {
+        /** @var \stdClass $result */
+        $result = $this->post(
+            'projects/' . $projectId . '/issues/' . $iid . '/links',
+            [
+                'target_project_id' => $targetProjectId,
+                'target_issue_iid' => $targetIid,
+                'link_type' => $linkType->value,
+            ],
+        );
+        return $result;
+    }
+
+    /**
      * GET /projects/{path}/issues/{iid}/notes
      *
      * Returns every note on a GitLab issue or work item in chronological order,
@@ -132,16 +207,7 @@ class Client
      */
     public function getIssueNotes(string $projectPath, int $iid): array
     {
-        $path = 'projects/' . urlencode($projectPath) . '/issues/' . $iid . '/notes';
-        $notes = [];
-        $page = 1;
-        do {
-            $result = $this->get($path, ['per_page' => 100, 'page' => $page, 'sort' => 'asc', 'order_by' => 'created_at']);
-            $batch = is_array($result) ? $result : [];
-            $notes = [...$notes, ...$batch];
-            $page++;
-        } while (count($batch) === 100);
-        return $notes;
+        return $this->getAllNotes('projects/' . urlencode($projectPath) . '/issues/' . $iid . '/notes');
     }
 
     /**
@@ -154,6 +220,44 @@ class Client
         /** @var \stdClass $result */
         $result = $this->get('projects/' . urlencode($path));
         return $result;
+    }
+
+    /**
+     * GET /projects/{path}/repository/commits/{sha}
+     *
+     * Accepts a full or abbreviated SHA. GitLab responds 404 when the project
+     * has no matching commit.
+     *
+     * @throws \Exception
+     */
+    public function getCommit(string $projectPath, string $sha): \stdClass
+    {
+        /** @var \stdClass $result */
+        $result = $this->get('projects/' . urlencode($projectPath) . '/repository/commits/' . urlencode($sha));
+        return $result;
+    }
+
+    /**
+     * GET /projects/{path}/repository/commits/{sha}/refs?type=all
+     *
+     * Returns every branch and tag that contains the commit, following
+     * pagination. Each ref has only a `type` (branch or tag) and a `name`.
+     *
+     * @return \stdClass[]
+     * @throws \Exception
+     */
+    public function getCommitRefs(string $projectPath, string $sha): array
+    {
+        $path = 'projects/' . urlencode($projectPath) . '/repository/commits/' . urlencode($sha) . '/refs';
+        $refs = [];
+        $page = 1;
+        do {
+            $result = $this->get($path, ['type' => 'all', 'per_page' => 100, 'page' => $page]);
+            $batch = is_array($result) ? $result : [];
+            $refs = [...$refs, ...$batch];
+            $page++;
+        } while (count($batch) === 100);
+        return $refs;
     }
 
     /**
@@ -184,12 +288,13 @@ class Client
     /**
      * GET /projects/{id}/merge_requests/{iid}
      *
+     * @param array<string, mixed> $params
      * @throws \Exception
      */
-    public function getMergeRequest(string|int $projectId, int $mrIid): \stdClass
+    public function getMergeRequest(string|int $projectId, int $mrIid, array $params = []): \stdClass
     {
         /** @var \stdClass $result */
-        $result = $this->get('projects/' . $projectId . '/merge_requests/' . $mrIid);
+        $result = $this->get('projects/' . $projectId . '/merge_requests/' . $mrIid, $params);
         return $result;
     }
 
@@ -218,6 +323,35 @@ class Client
     }
 
     /**
+     * GET /projects/{id}/merge_requests/{iid}/closes_issues
+     *
+     * Returns the issues and work items GitLab closes when the merge request
+     * merges. A title such as "Issue #N:" does not add N to this list.
+     *
+     * @return \stdClass[]
+     * @throws \Exception
+     */
+    public function getMergeRequestClosesIssues(string|int $projectId, int $mrIid): array
+    {
+        $result = $this->get('projects/' . $projectId . '/merge_requests/' . $mrIid . '/closes_issues', ['per_page' => 100]);
+        return is_array($result) ? $result : [];
+    }
+
+    /**
+     * GET /projects/{id}/merge_requests/{iid}/notes
+     *
+     * Returns every note on a merge request in chronological order, following
+     * pagination. Callers decide whether to keep system notes.
+     *
+     * @return \stdClass[]
+     * @throws \Exception
+     */
+    public function getMergeRequestNotes(string|int $projectId, int $mrIid): array
+    {
+        return $this->getAllNotes('projects/' . $projectId . '/merge_requests/' . $mrIid . '/notes');
+    }
+
+    /**
      * GET /projects/{id}/pipelines/{pipeline_id}/jobs
      *
      * @return \stdClass[]
@@ -227,6 +361,68 @@ class Client
     {
         $result = $this->get('projects/' . $projectId . '/pipelines/' . $pipelineId . '/jobs');
         return is_array($result) ? $result : [];
+    }
+
+    /**
+     * GET /projects/{path}/templates/issues
+     *
+     * Lists the names of a project's issue description templates, which live
+     * in the repository under `.gitlab/issue_templates/`.
+     *
+     * @return string[]
+     * @throws \Exception
+     */
+    public function getIssueTemplateNames(string $projectPath): array
+    {
+        $result = $this->get('projects/' . urlencode($projectPath) . '/templates/issues', ['per_page' => 100]);
+        $names = [];
+        foreach (is_array($result) ? $result : [] as $template) {
+            if (is_object($template) && isset($template->name) && is_string($template->name)) {
+                $names[] = $template->name;
+            }
+        }
+        return $names;
+    }
+
+    /**
+     * GET /projects/{path}/templates/issues/{name}
+     *
+     * @throws \Exception
+     */
+    public function getIssueTemplate(string $projectPath, string $name): string
+    {
+        $result = $this->get('projects/' . urlencode($projectPath) . '/templates/issues/' . rawurlencode($name));
+        return is_object($result) && isset($result->content) && is_string($result->content) ? $result->content : '';
+    }
+
+    /**
+     * GET /projects/{path}/labels
+     *
+     * Lists every label available to a project, including inherited group
+     * labels. Requires authentication on git.drupalcode.org.
+     *
+     * @return string[]
+     * @throws \Exception
+     */
+    public function getLabelNames(string $projectPath): array
+    {
+        $names = [];
+        $page = 1;
+        do {
+            $result = $this->get('projects/' . urlencode($projectPath) . '/labels', [
+                'per_page' => 100,
+                'page' => $page,
+                'include_ancestor_groups' => 'true',
+            ]);
+            $batch = is_array($result) ? $result : [];
+            foreach ($batch as $label) {
+                if (is_object($label) && isset($label->name) && is_string($label->name)) {
+                    $names[] = $label->name;
+                }
+            }
+            $page++;
+        } while (count($batch) === 100);
+        return $names;
     }
 
     /**
@@ -260,6 +456,9 @@ class Client
      * Work item iids are unique only within a project, so this fetches each iid
      * from the same project path. Failed or non-decodable responses map to null.
      *
+     * GitLab rejects an expired or revoked token with a 401 even for public work
+     * items, so iids rejected that way are fetched again without the token.
+     *
      * @param int[] $iids
      * @return array<int, GitLabIssue|null>
      */
@@ -270,13 +469,27 @@ class Client
         }
 
         $path = 'projects/' . urlencode($projectPath) . '/issues/';
-        $issues = [];
         $promises = [];
         foreach ($iids as $iid) {
             $promises[$iid] = $this->client->requestAsync('GET', $path . $iid);
         }
-
         $results = Utils::settle($promises)->wait();
+
+        if ($this->sendsToken) {
+            $anonymousPromises = [];
+            foreach ($results as $iid => $result) {
+                if (self::isUnauthorized($result)) {
+                    $anonymousPromises[$iid] = $this->client->sendAsync(
+                        new Request('GET', $path . $iid, self::DEFAULT_HEADERS),
+                        // Dropping the client's default headers leaves out the token.
+                        ['headers' => null]
+                    );
+                }
+            }
+            $results = array_replace($results, Utils::settle($anonymousPromises)->wait());
+        }
+
+        $issues = [];
         foreach ($results as $iid => $result) {
             if ($result['state'] !== PromiseInterface::FULFILLED) {
                 $issues[$iid] = null;
@@ -291,6 +504,15 @@ class Client
         }
 
         return $issues;
+    }
+
+    /**
+     * @param array{state: string, value?: mixed, reason?: mixed} $result
+     */
+    private static function isUnauthorized(array $result): bool
+    {
+        $reason = $result['reason'] ?? null;
+        return $reason instanceof RequestException && $reason->getResponse()?->getStatusCode() === 401;
     }
 
     /**

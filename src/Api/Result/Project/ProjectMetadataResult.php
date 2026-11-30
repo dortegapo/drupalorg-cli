@@ -8,10 +8,22 @@ use mglaman\DrupalOrg\Result\ResultInterface;
 
 final class ProjectMetadataResult implements ResultInterface
 {
+    /** @var list<SupportingOrganization> */
+    public readonly array $supportingOrganizations;
+
+    public readonly ProjectIssueSettings $issues;
+
+    public readonly ProjectResources $resources;
+
     /**
      * @param list<string> $dependencies
      * @param list<string> $features
      * @param list<string> $integrations
+     * @param list<string> $categories
+     * @param list<string> $ecosystems
+     * @param list<array{name: string, howTheyHelped: string}|SupportingOrganization> $supportingOrganizations
+     * @param array<string, mixed>|ProjectIssueSettings $issues
+     * @param array<string, mixed>|ProjectResources $resources
      * @param array{input: ?int, output: ?int, total: ?int} $tokenUsage
      */
     public function __construct(
@@ -27,7 +39,24 @@ final class ProjectMetadataResult implements ResultInterface
         public readonly string $providerId,
         public readonly string $modelId,
         public readonly array $tokenUsage,
+        public readonly array $categories = [],
+        public readonly array $ecosystems = [],
+        array $supportingOrganizations = [],
+        array|ProjectIssueSettings $issues = [],
+        array|ProjectResources $resources = [],
     ) {
+        $this->supportingOrganizations = array_map(
+            static fn(array|SupportingOrganization $organization): SupportingOrganization => $organization instanceof SupportingOrganization
+                ? $organization
+                : SupportingOrganization::fromArray($organization),
+            $supportingOrganizations,
+        );
+        $this->issues = $issues instanceof ProjectIssueSettings
+            ? $issues
+            : ProjectIssueSettings::fromArray($issues);
+        $this->resources = $resources instanceof ProjectResources
+            ? $resources
+            : ProjectResources::fromArray($resources);
     }
 
     public function jsonSerialize(): mixed
@@ -45,6 +74,14 @@ final class ProjectMetadataResult implements ResultInterface
             'provider_id' => $this->providerId,
             'model_id' => $this->modelId,
             'token_usage' => $this->tokenUsage,
+            'categories' => $this->categories,
+            'ecosystems' => $this->ecosystems,
+            'supporting_organizations' => array_map(
+                static fn(SupportingOrganization $organization): array => $organization->toArray(),
+                $this->supportingOrganizations,
+            ),
+            'issues' => $this->issues->toArray(),
+            'resources' => $this->resources->jsonSerialize(),
         ];
     }
 }

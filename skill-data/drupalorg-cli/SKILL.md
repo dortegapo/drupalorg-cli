@@ -56,6 +56,12 @@ place of a plain Drupal.org NID:
 | Explicit path | `project/ai_context#3586157` |
 | Full URL | `https://git.drupalcode.org/project/ai_context/-/work_items/3586157` |
 
+Inside a clone of a project that uses GitLab work items, a bare number is that
+project's work item. Elsewhere, a bare number is looked up as a Drupal.org node
+ID, and work item IDs collide with other projects' node IDs. For projects on
+GitLab work items, pass `project/<machine_name>#<id>` when you are not in their
+clone.
+
 ```bash
 drupalorg <command> [arguments]
 ```
@@ -68,13 +74,52 @@ Commands that fetch data accept `--format` / `-f`:
 |--------|-------------|---------|
 | `text` | Human-readable plain text (default) | All commands |
 | `json` | Machine-readable JSON | Most commands |
-| `md`   | Markdown suitable for display or copy-paste | `issue:show`, `issue:get-fork`, `mr:list`, `mr:status`, `mr:files`, `mr:diff`, `project:issues`, `project:releases`, `project:release-notes`, `maintainer:issues` |
-| `llm`  | Structured XML optimised for agent consumption | `issue:show` (add `--with-comments` to include comment thread), `issue:get-fork`, `mr:list`, `mr:status`, `mr:files`, `mr:diff`, `project:issues`, `project:releases`, `project:release-notes`, `maintainer:issues` |
+| `md`   | Markdown suitable for display or copy-paste | `issue:show`, `issue:get-fork`, `mr:list`, `mr:status`, `mr:show`, `mr:files`, `mr:diff`, `project:issues`, `project:releases`, `project:release-notes`, `project:contains`, `maintainer:issues` |
+| `llm`  | Structured XML optimised for agent consumption | `issue:show` (add `--with-comments` to include comment thread), `issue:get-fork`, `mr:list`, `mr:status`, `mr:show` (add `--with-comments` for review notes), `mr:files`, `mr:diff`, `project:issues`, `project:releases`, `project:release-notes`, `project:contains`, `maintainer:issues` |
 
 **Agents should always pass `--format=llm`** to get rich, structured output
 with clearly labelled fields, contributor lists, and change records.
 
 ## Command Reference
+
+### Project publication
+
+`project:publish <module>` validates a committed module, checks the Drupal.org
+project and repository, and resumes the first incomplete source, tag, release, or
+Composer verification step. For a new project it runs the optional AI contribution
+review, prints generated metadata for the human Drupal.org form, and polls until the
+project exists.
+
+```bash
+drupalorg project:publish <module>
+drupalorg project:publish <module> --release-version=1.0.0 --branch=1.0.x
+drupalorg project:publish <module> --dry-run --release-version=1.0.0 --branch=1.0.x
+```
+
+The source must be committed and clean. An initial interactive run may initialize
+Git and create the module-only commit; untracked files are never published. Git
+publication requires Drupal.org SSH access. The command first respects the user's
+normal OpenSSH configuration and, when needed, can select a local SSH identity
+that successfully authenticates and reuse it for source and tag pushes. Drupal.org
+project and release forms remain human-reviewed browser steps. The command waits
+for both creations automatically and resumes after Save. Rerun
+`project:publish` after an interruption or while Composer packaging is still
+propagating. Use `--no-browser` to print URLs without opening them. `--dry-run`
+performs read-only inspection and prints the resumable plan.
+
+`browser:setup` optionally configures the Browser Companion for project form
+prefill. The extension fills fields from generated metadata but never submits
+the form. Local/development installation is supported, but no browser-store
+distribution is published yet. If it is not configured, not published for the
+selected browser, or cannot be launched, `project:publish` uses the normal
+manual form. Project verification polls immediately and backs off to a maximum
+five-second interval;
+the command resumes automatically after Save without an Enter prompt.
+
+```bash
+drupalorg browser:setup
+drupalorg browser:setup --reset
+```
 
 ### Issue commands
 
@@ -160,6 +205,20 @@ drupalorg mr:files 'project/drupal!708' --format=llm
 drupalorg mr:status <nid> <mr-iid> --format=llm
 drupalorg mr:status 'project/drupal!708' --format=llm
 
+# Show whether a merge request is ready: draft, detailed_merge_status,
+# has_conflicts, blocking_discussions_resolved, head pipeline, and the work
+# items it closes (an "Issue #N:" title does not close N; closes_issues shows
+# what will). has_conflicts is "unknown" until GitLab checks mergeability;
+# run again shortly. Supports --format=text (default), json, md, llm
+drupalorg mr:show 'project/drupal!708' --format=llm
+# --with-comments adds non-system notes, with file and line for inline notes.
+# drupalbot notes are skipped unless --include-bot-comments. Comments need a
+# GitLab token; without one, the MR state still prints with a comments_error.
+drupalorg mr:show <nid> <mr-iid> --with-comments --format=llm
+# A #note_<id> link implies --with-comments and marks that note with target="true".
+# If the note is not on the MR, <target_note_id missing="true"> says so
+drupalorg mr:show 'https://git.drupalcode.org/project/drupal/-/merge_requests/708#note_3625786' --format=llm
+
 # Show failed job traces from the latest pipeline for a merge request
 # Supports --format=text (default), json
 drupalorg mr:logs <nid> <mr-iid>
@@ -195,6 +254,51 @@ drupalorg issue:unlabel <ref> <label> [label...]
 drupalorg issue:relabel <ref> <label> [label...]
 ```
 
+Post a plain comment on a work item. Pass exactly one of `--message` or `--file`.
+Use `--file` for multi-paragraph Markdown; `--file=-` reads stdin. Prints the note URL.
+
+```bash
+drupalorg issue:comment <ref> --message="Thanks for retesting."
+drupalorg issue:comment <ref> --file=note.md
+cat note.md | drupalorg issue:comment <ref> --file=-
+```
+
+Create a new issue (work item) in a project whose issue queue lives on GitLab. Creating an
+issue is public, so work through these steps:
+
+1. **Fetch the issue template.** Without a description, GitLab silently fills in the
+   project's Default template, including its AI-use policy and AI disclosure section.
+   Print the template, fill it in (remove the HTML comments and complete the AI disclosure,
+   since you are an AI tool), and pass the result with `--file`.
+2. **Dry run.** `--dry-run` lists open issues with a near-identical title (possible
+   duplicates) and rejects labels the project doesn't have, suggesting the closest match.
+   If it reports a duplicate, comment on that issue instead of creating a new one.
+3. **Create.** Prints the new `project/name#iid` ref, which the other issue commands accept.
+
+`--title` is required. `--category` is `bug`, `task`, `feature`, `support`, or `plan`;
+`--label` adds extra labels and can be repeated. Use `--confidential` for potential
+security issues. Projects still on the Drupal.org issue queue fail with a link to the web
+form.
+
+```bash
+drupalorg issue:template <project> > issue.md            # then fill in issue.md
+drupalorg issue:template <project> --format=json         # name, content, and the available templates
+drupalorg issue:create <project> --title="Add a dry run flag" --file=issue.md --category=feature --dry-run
+drupalorg issue:create <project> --title="Add a dry run flag" --file=issue.md --category=feature
+drupalorg issue:create <project> --title="Crash on save" --file=issue.md --category=bug --label=state::needsWork --format=json
+drupalorg issue:create <project> --title="XSS in the admin form" --file=issue.md --category=bug --confidential
+```
+
+Link two work items, in the same project or across projects. `--type` is `relates_to`
+(default), `blocks`, or `is_blocked_by`. GitLab requires membership in both projects;
+on a 403 the command prints `issue:comment` commands to post a note on each side instead.
+
+```bash
+drupalorg issue:relate <ref> <target-ref>
+drupalorg issue:relate <ref> <target-ref> --type=is_blocked_by
+# Linking an already-linked pair succeeds and reports already_linked.
+```
+
 Authentication requires a GitLab token. The CLI reads `DRUPALORG_GITLAB_TOKEN` and
 falls back to `glab config get token --host git.drupalcode.org` when that env var is
 unset.
@@ -204,9 +308,9 @@ unset.
 ```bash
 # List open issues for a project
 # For projects using GitLab work items, fetches from GitLab API automatically
-# type: all (default), rtbc, or review; --core defaults to 8.x; --limit defaults to 10
+# type: all (default), rtbc, or review; --limit defaults to 10
 # --category filters by issue type: bug, task, feature, support, plan (omit for all categories)
-# Note: type/core/category filters only apply to D.o issue queue projects
+# Note: type and category filters only apply to D.o issue queue projects
 drupalorg project:issues [project] [type] [--category=bug|task|feature|support|plan] --format=llm
 
 # Search issues for a project by title keyword
@@ -219,6 +323,11 @@ drupalorg project:releases <project> --format=llm
 
 # Display release notes for a specific release
 drupalorg project:release-notes <project> <release> --format=llm
+
+# List the branches and tags that contain a commit, without a local clone
+# Accepts a full or short SHA; project is auto-detected from git remote if omitted
+# Tags are ordered oldest first, so the first tag is the release that shipped it
+drupalorg project:contains [project] <sha> --format=llm
 
 # Open the project page in the default browser
 drupalorg project:link <project>

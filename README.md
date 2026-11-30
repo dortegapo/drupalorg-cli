@@ -6,7 +6,7 @@ A command line tool for interfacing with Drupal.org and GitLab (git.drupalcode.o
 
 ## Requirements
 
-* PHP 8.1 or higher, with cURL support
+* PHP 8.2 or higher, with cURL support
 * [Git](https://git-scm.com/) - Required by the `issue:branch`, `issue:setup-remote`, and `issue:checkout` commands that work with issue forks.
 
 ## Installation
@@ -82,6 +82,62 @@ Use the 'list' command to see available commands.
 drupalorg list
 ```
 
+## Project publication
+
+`project:publish <module>` publishes a committed Drupal module subtree through
+the Drupal.org project, Git, release, and Composer workflow. It accepts either
+an explicit module directory or a machine name resolvable from the current
+Drupal/Composer project.
+
+```bash
+drupalorg project:publish ./web/modules/custom/example_module
+drupalorg project:publish example_module
+drupalorg project:publish example_module --release-version=1.0.0 --branch=1.0.x
+```
+
+For a missing project it retains the optional review, metadata, and manual
+project-creation handoff. Once the Drupal.org project exists it resumes at the
+first unfinished publication stage: repository availability, source push,
+release tag, manual release form, release verification, or Composer metadata.
+
+- `--release-version` and `--branch` select the release tag and release branch. They
+  are required in non-interactive publication runs; interactive mode suggests
+  `1.0.0` and `1.0.x` but always asks for confirmation through the prompt.
+- `--dry-run` inspects project and Git refs without mutating anything and
+  prints the resumable plan.
+- `--no-browser` prints the normal Drupal.org creation URL instead of opening a
+  browser, including the manual Drupal.org release form.
+- `browser:setup` configures the optional Browser Companion used to prefill the
+  project form from generated metadata. The companion only fills the form; it
+  never submits it. If it is not configured, unavailable, or cannot be opened,
+  publication falls back to the normal manual form.
+- No browser-store distribution is published yet; local/development installation
+  is supported.
+- Git publishing needs SSH access to `git@git.drupal.org`. The command first
+  respects the user's normal OpenSSH configuration and, when needed, can select
+  a local SSH identity that successfully authenticates and reuse it for source
+  and tag pushes. It never stores credentials, alters `origin`, force-pushes, or
+  moves a tag.
+- Source must be committed. Only the module subtree is exported with `git
+  archive`; untracked files are excluded and obvious sensitive tracked files
+  block publication.
+- Drupal.org project and release forms remain human-reviewed browser steps. The
+  command waits for both creations automatically and resumes after Save. Rerun
+  `project:publish` after an interruption or while Composer packaging is still
+  propagating. Composer verification uses a temporary directory and
+  `https://packages.drupal.org/8`, never the user's project files.
+- When Drupal AI is available, the optional review asks before sending selected
+  module source to the configured provider. Source selection has a budget, and
+  local redaction is best effort rather than a guarantee that every secret is
+  detected. A PDF report is generated locally when the review runs.
+- The generated Drupal.org metadata is advisory. Review it and save the form
+  yourself; the CLI never submits the form.
+
+Project creation and release verification use automatic polling after Save. The
+project checks start immediately and back off to a maximum five-second interval;
+no extra Enter prompt is required. Ctrl+C remains the way to cancel a waiting
+command.
+
 ## Commands
 
 ````
@@ -110,8 +166,13 @@ Available commands:
   mr:files                  List changed files in a merge request.
   mr:list            [mrl]  List merge requests for a Drupal.org issue fork or project.
   mr:logs                   Show failed job traces from the latest pipeline for a merge request.
+  mr:show                   Show merge request state, the work items it closes, and optionally its review notes.
   mr:status                 Show the pipeline status for a merge request.
+ browser
+  browser:setup             Configure the optional Drupal.org browser companion.
  project
+  project:contains          Lists the branches and tags that contain a commit.
+  project:publish             Publish a module to Drupal.org.
   project:issues      [pi]  Lists issues for a project.
   project:kanban            Opens project kanban
   project:link              Opens project page
