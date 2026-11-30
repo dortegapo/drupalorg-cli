@@ -30,13 +30,6 @@ class ProjectIssues extends ProjectCommandBase
                 'all'
             )
             ->addOption(
-                'core',
-                null,
-                InputOption::VALUE_OPTIONAL,
-                'Core version',
-                '8.x'
-            )
-            ->addOption(
                 'limit',
                 null,
                 InputOption::VALUE_OPTIONAL,
@@ -109,7 +102,6 @@ class ProjectIssues extends ProjectCommandBase
         $result = $action(
             $this->projectData,
             $type,
-            (string) $this->stdIn->getOption('core'),
             $limit,
             $category
         );

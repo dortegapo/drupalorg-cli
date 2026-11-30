@@ -2,6 +2,7 @@
 
 namespace mglaman\DrupalOrg\Action\Maintainer;
 
+use CzProject\GitPhp\GitException;
 use CzProject\GitPhp\GitRepository;
 use mglaman\DrupalOrg\Action\ActionInterface;
 use mglaman\DrupalOrg\Client;
@@ -37,20 +38,17 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
         string $ref1,
         string $ref2
     ): MaintainerReleaseNotesResult {
-        $tags = $repository->getTags() ?? [];
-
-        if (!in_array($ref1, $tags, true)) {
-            throw new \InvalidArgumentException(sprintf('The %s tag is not valid.', $ref1));
-        }
-        if (($ref2 !== 'HEAD') && !in_array($ref2, $tags, true)) {
-            throw new \InvalidArgumentException(sprintf('The %s tag is not valid.', $ref2));
+        foreach ([$ref1, $ref2] as $ref) {
+            if (!self::isCommit($repository, $ref)) {
+                throw new \InvalidArgumentException(sprintf('%s is not a tag, branch, or commit in this repository.', $ref));
+            }
         }
 
         $process = new Process([
             'git',
             'log',
             '-s',
-            '--format=%x00%s%x1f%ae%x1f%ce%x1f%b',
+            '--format=%x00%s%x1f%ae%x1f%ce%x1f%P%x1f%b',
             "$ref1..$ref2",
         ], $cwd);
         $process->run();
@@ -72,12 +70,13 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
         $commits = [];
         $commitBlocks = array_filter(explode("\x00", $process->getOutput()));
         foreach ($commitBlocks as $block) {
-            $parts = explode("\x1f", $block, 4);
+            $parts = explode("\x1f", $block, 5);
             $commit = new \stdClass();
             $commit->title = trim($parts[0]);
             $commit->author_email = trim($parts[1] ?? '');
             $commit->committer_email = trim($parts[2] ?? '');
-            $commit->message = $parts[3] ?? '';
+            $commit->is_merge = str_contains(trim($parts[3] ?? ''), ' ');
+            $commit->message = $parts[4] ?? '';
             $commits[] = $commit;
         }
 
@@ -117,7 +116,7 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
         $sourceLinks = [];
         foreach ($nidList as $nid) {
             $sourceLinks[$nid] = $isGitLab
-                ? sprintf('https://git.drupalcode.org/project/%s/-/work_items/%s', $machineName, $nid)
+                ? self::workItemUrl($machineName, $nid)
                 : sprintf('https://www.drupal.org/node/%s', $nid);
         }
         $contributorsFromApi = $drupalOrg->getContributorsFromJsonApi($sourceLinks);
@@ -135,8 +134,15 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
         // Map each issue ID to its resolved canonical URL.
         $issueLinks = [];
 
+        // Work items GitLab did not return, so their links and categories are
+        // built without the API data.
+        $unresolvedIssueIds = [];
+
         // Process commits into categorized changes.
         $categorizedChanges = [];
+        // Commits with no issue ID. Merge commits are left out, because the
+        // commits they merge are listed on their own.
+        $otherCommits = [];
         foreach ($commits as $commit) {
             $nid = CommitParser::getNid($commit->title);
 
@@ -145,7 +151,7 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
             if ($nid !== null) {
                 if ($isGitLab) {
                     $issue = $gitLabIssues[(int) $nid] ?? null;
-                    $link = sprintf('https://www.drupal.org/project/%s/issues/%s', $machineName, $nid);
+                    $link = self::workItemUrl($machineName, $nid);
                     if ($issue !== null) {
                         $issueCategoryLabel = self::categoryFromGitLabLabels($issue->labels)
                             ?? CommitParser::categoryFromConventionalCommit($commit->title)
@@ -155,6 +161,7 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
                         }
                     } else {
                         $issueCategoryLabel = CommitParser::categoryFromConventionalCommit($commit->title) ?? 'Misc';
+                        $unresolvedIssueIds[$nid] = $nid;
                     }
                 } elseif (isset($issueDetails[$nid])) {
                     $issueCategory = $issueDetails[$nid]->fieldIssueCategory;
@@ -193,6 +200,8 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
 
             if ($nid !== null && !isset($categorizedChanges[$issueCategoryLabel][$nid])) {
                 $categorizedChanges[$issueCategoryLabel][$nid] = $this->cleanCommitTitle($commit->title);
+            } elseif ($nid === null && !$commit->is_merge) {
+                $otherCommits[] = $commit->title;
             }
         }
         ksort($categorizedChanges);
@@ -213,7 +222,27 @@ class GetMaintainerReleaseNotesAction implements ActionInterface
             changeRecords: $changeRecords,
             issueLinks: $issueLinks,
             isGitLab: $isGitLab,
+            unresolvedIssueIds: array_values($unresolvedIssueIds),
+            otherCommits: $otherCommits,
         );
+    }
+
+    /**
+     * Whether a tag, branch, or SHA resolves to a commit.
+     */
+    private static function isCommit(GitRepository $repository, string $ref): bool
+    {
+        try {
+            $repository->execute('rev-parse', '--verify', '--quiet', $ref . '^{commit}');
+        } catch (GitException) {
+            return false;
+        }
+        return true;
+    }
+
+    private static function workItemUrl(string $machineName, string $iid): string
+    {
+        return sprintf('https://git.drupalcode.org/project/%s/-/work_items/%s', $machineName, $iid);
     }
 
     /**

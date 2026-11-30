@@ -56,6 +56,12 @@ place of a plain Drupal.org NID:
 | Explicit path | `project/ai_context#3586157` |
 | Full URL | `https://git.drupalcode.org/project/ai_context/-/work_items/3586157` |
 
+Inside a clone of a project that uses GitLab work items, a bare number is that
+project's work item. Elsewhere, a bare number is looked up as a Drupal.org node
+ID, and work item IDs collide with other projects' node IDs. For projects on
+GitLab work items, pass `project/<machine_name>#<id>` when you are not in their
+clone.
+
 ```bash
 drupalorg <command> [arguments]
 ```
@@ -257,6 +263,32 @@ drupalorg issue:comment <ref> --file=note.md
 cat note.md | drupalorg issue:comment <ref> --file=-
 ```
 
+Create a new issue (work item) in a project whose issue queue lives on GitLab. Creating an
+issue is public, so work through these steps:
+
+1. **Fetch the issue template.** Without a description, GitLab silently fills in the
+   project's Default template, including its AI-use policy and AI disclosure section.
+   Print the template, fill it in (remove the HTML comments and complete the AI disclosure,
+   since you are an AI tool), and pass the result with `--file`.
+2. **Dry run.** `--dry-run` lists open issues with a near-identical title (possible
+   duplicates) and rejects labels the project doesn't have, suggesting the closest match.
+   If it reports a duplicate, comment on that issue instead of creating a new one.
+3. **Create.** Prints the new `project/name#iid` ref, which the other issue commands accept.
+
+`--title` is required. `--category` is `bug`, `task`, `feature`, `support`, or `plan`;
+`--label` adds extra labels and can be repeated. Use `--confidential` for potential
+security issues. Projects still on the Drupal.org issue queue fail with a link to the web
+form.
+
+```bash
+drupalorg issue:template <project> > issue.md            # then fill in issue.md
+drupalorg issue:template <project> --format=json         # name, content, and the available templates
+drupalorg issue:create <project> --title="Add a dry run flag" --file=issue.md --category=feature --dry-run
+drupalorg issue:create <project> --title="Add a dry run flag" --file=issue.md --category=feature
+drupalorg issue:create <project> --title="Crash on save" --file=issue.md --category=bug --label=state::needsWork --format=json
+drupalorg issue:create <project> --title="XSS in the admin form" --file=issue.md --category=bug --confidential
+```
+
 Link two work items, in the same project or across projects. `--type` is `relates_to`
 (default), `blocks`, or `is_blocked_by`. GitLab requires membership in both projects;
 on a 403 the command prints `issue:comment` commands to post a note on each side instead.
@@ -276,9 +308,9 @@ unset.
 ```bash
 # List open issues for a project
 # For projects using GitLab work items, fetches from GitLab API automatically
-# type: all (default), rtbc, or review; --core defaults to 8.x; --limit defaults to 10
+# type: all (default), rtbc, or review; --limit defaults to 10
 # --category filters by issue type: bug, task, feature, support, plan (omit for all categories)
-# Note: type/core/category filters only apply to D.o issue queue projects
+# Note: type and category filters only apply to D.o issue queue projects
 drupalorg project:issues [project] [type] [--category=bug|task|feature|support|plan] --format=llm
 
 # Search issues for a project by title keyword

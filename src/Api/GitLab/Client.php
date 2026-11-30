@@ -2,7 +2,9 @@
 
 namespace mglaman\DrupalOrg\GitLab;
 
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\Utils;
 use GuzzleRetry\GuzzleRetryMiddleware;
@@ -13,7 +15,14 @@ class Client
 {
     public const API_URL = 'https://git.drupalcode.org/api/v4/';
 
+    private const DEFAULT_HEADERS = [
+        'User-Agent' => 'DrupalOrgCli/0.0.1',
+        'Accept' => 'application/json',
+    ];
+
     private \GuzzleHttp\Client $client;
+
+    private bool $sendsToken = false;
 
     /**
      * @param \GuzzleHttp\HandlerStack|null $handler
@@ -29,14 +38,12 @@ class Client
             'default_retry_multiplier' => 1.5,
         ]), 'retry');
 
-        $headers = [
-            'User-Agent' => 'DrupalOrgCli/0.0.1',
-            'Accept' => 'application/json',
-        ];
+        $headers = self::DEFAULT_HEADERS;
 
         $token = self::resolveToken();
         if ($token !== null) {
             $headers['Authorization'] = 'Bearer ' . $token;
+            $this->sendsToken = true;
         }
 
         $this->client = new \GuzzleHttp\Client([
@@ -137,6 +144,33 @@ class Client
             'projects/' . urlencode($projectPath) . '/issues/' . $iid . '/notes',
             ['body' => $body],
         );
+        return $result;
+    }
+
+    /**
+     * POST /projects/{path}/issues
+     *
+     * Creates a GitLab issue (work item) in a project. Labels are sent as a
+     * comma-separated list, as the API expects. Without a description, GitLab
+     * fills in the project's Default issue template, if it has one.
+     *
+     * @param string[] $labels
+     * @throws \Exception
+     */
+    public function createIssue(string $projectPath, string $title, string $description, array $labels = [], bool $confidential = false): \stdClass
+    {
+        $body = ['title' => $title];
+        if ($description !== '') {
+            $body['description'] = $description;
+        }
+        if ($labels !== []) {
+            $body['labels'] = implode(',', $labels);
+        }
+        if ($confidential) {
+            $body['confidential'] = true;
+        }
+        /** @var \stdClass $result */
+        $result = $this->post('projects/' . urlencode($projectPath) . '/issues', $body);
         return $result;
     }
 
@@ -330,6 +364,68 @@ class Client
     }
 
     /**
+     * GET /projects/{path}/templates/issues
+     *
+     * Lists the names of a project's issue description templates, which live
+     * in the repository under `.gitlab/issue_templates/`.
+     *
+     * @return string[]
+     * @throws \Exception
+     */
+    public function getIssueTemplateNames(string $projectPath): array
+    {
+        $result = $this->get('projects/' . urlencode($projectPath) . '/templates/issues', ['per_page' => 100]);
+        $names = [];
+        foreach (is_array($result) ? $result : [] as $template) {
+            if (is_object($template) && isset($template->name) && is_string($template->name)) {
+                $names[] = $template->name;
+            }
+        }
+        return $names;
+    }
+
+    /**
+     * GET /projects/{path}/templates/issues/{name}
+     *
+     * @throws \Exception
+     */
+    public function getIssueTemplate(string $projectPath, string $name): string
+    {
+        $result = $this->get('projects/' . urlencode($projectPath) . '/templates/issues/' . rawurlencode($name));
+        return is_object($result) && isset($result->content) && is_string($result->content) ? $result->content : '';
+    }
+
+    /**
+     * GET /projects/{path}/labels
+     *
+     * Lists every label available to a project, including inherited group
+     * labels. Requires authentication on git.drupalcode.org.
+     *
+     * @return string[]
+     * @throws \Exception
+     */
+    public function getLabelNames(string $projectPath): array
+    {
+        $names = [];
+        $page = 1;
+        do {
+            $result = $this->get('projects/' . urlencode($projectPath) . '/labels', [
+                'per_page' => 100,
+                'page' => $page,
+                'include_ancestor_groups' => 'true',
+            ]);
+            $batch = is_array($result) ? $result : [];
+            foreach ($batch as $label) {
+                if (is_object($label) && isset($label->name) && is_string($label->name)) {
+                    $names[] = $label->name;
+                }
+            }
+            $page++;
+        } while (count($batch) === 100);
+        return $names;
+    }
+
+    /**
      * GET /projects/{path}/issues/{iid}
      *
      * @throws \Exception
@@ -360,6 +456,9 @@ class Client
      * Work item iids are unique only within a project, so this fetches each iid
      * from the same project path. Failed or non-decodable responses map to null.
      *
+     * GitLab rejects an expired or revoked token with a 401 even for public work
+     * items, so iids rejected that way are fetched again without the token.
+     *
      * @param int[] $iids
      * @return array<int, GitLabIssue|null>
      */
@@ -370,13 +469,27 @@ class Client
         }
 
         $path = 'projects/' . urlencode($projectPath) . '/issues/';
-        $issues = [];
         $promises = [];
         foreach ($iids as $iid) {
             $promises[$iid] = $this->client->requestAsync('GET', $path . $iid);
         }
-
         $results = Utils::settle($promises)->wait();
+
+        if ($this->sendsToken) {
+            $anonymousPromises = [];
+            foreach ($results as $iid => $result) {
+                if (self::isUnauthorized($result)) {
+                    $anonymousPromises[$iid] = $this->client->sendAsync(
+                        new Request('GET', $path . $iid, self::DEFAULT_HEADERS),
+                        // Dropping the client's default headers leaves out the token.
+                        ['headers' => null]
+                    );
+                }
+            }
+            $results = array_replace($results, Utils::settle($anonymousPromises)->wait());
+        }
+
+        $issues = [];
         foreach ($results as $iid => $result) {
             if ($result['state'] !== PromiseInterface::FULFILLED) {
                 $issues[$iid] = null;
@@ -391,6 +504,15 @@ class Client
         }
 
         return $issues;
+    }
+
+    /**
+     * @param array{state: string, value?: mixed, reason?: mixed} $result
+     */
+    private static function isUnauthorized(array $result): bool
+    {
+        $reason = $result['reason'] ?? null;
+        return $reason instanceof RequestException && $reason->getResponse()?->getStatusCode() === 401;
     }
 
     /**

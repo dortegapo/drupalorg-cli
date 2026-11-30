@@ -138,6 +138,81 @@ class ClientTest extends TestCase
         self::assertSame('{"body":"\/do:fork"}', (string) $request->getBody());
     }
 
+    public function testCreateIssueSendsTitleDescriptionAndCommaSeparatedLabels(): void
+    {
+        $issue = $this->client(self::json(['iid' => 3590001], 201))
+            ->createIssue('project/tool', 'Add a "dry run" flag', "## Problem\n\n`code`", ['category::feature', 'state::needsWork']);
+
+        self::assertSame(3590001, $issue->iid);
+        $request = $this->sentRequest();
+        self::assertSame('POST', $request->getMethod());
+        self::assertSame(
+            'https://git.drupalcode.org/api/v4/projects/project%2Ftool/issues',
+            (string) $request->getUri()
+        );
+        self::assertSame('Bearer test-token', $request->getHeaderLine('Authorization'));
+        self::assertSame('application/json', $request->getHeaderLine('Content-Type'));
+        self::assertSame(
+            [
+                'title' => 'Add a "dry run" flag',
+                'description' => "## Problem\n\n`code`",
+                'labels' => 'category::feature,state::needsWork',
+            ],
+            json_decode((string) $request->getBody(), true, 512, JSON_THROW_ON_ERROR)
+        );
+    }
+
+    public function testCreateIssueOmitsEmptyDescriptionAndLabels(): void
+    {
+        $this->client(self::json(['iid' => 1], 201))->createIssue('project/tool', 'Title', '');
+
+        self::assertSame('{"title":"Title"}', (string) $this->sentRequest()->getBody());
+    }
+
+    public function testCreateIssueSendsConfidential(): void
+    {
+        $this->client(self::json(['iid' => 1], 201))->createIssue('project/tool', 'Title', '', [], true);
+
+        self::assertSame('{"title":"Title","confidential":true}', (string) $this->sentRequest()->getBody());
+    }
+
+    public function testGetIssueTemplateNames(): void
+    {
+        $names = $this->client(self::json([['key' => 'Default', 'name' => 'Default'], ['key' => 'Bug', 'name' => 'Bug']]))
+            ->getIssueTemplateNames('project/tool');
+
+        self::assertSame(['Default', 'Bug'], $names);
+        self::assertSame(
+            'https://git.drupalcode.org/api/v4/projects/project%2Ftool/templates/issues?per_page=100',
+            (string) $this->sentRequest()->getUri()
+        );
+    }
+
+    public function testGetIssueTemplateEncodesName(): void
+    {
+        $content = $this->client(self::json(['name' => 'Bug report', 'content' => "## Steps\n"]))
+            ->getIssueTemplate('project/tool', 'Bug report');
+
+        self::assertSame("## Steps\n", $content);
+        self::assertSame(
+            'https://git.drupalcode.org/api/v4/projects/project%2Ftool/templates/issues/Bug%20report',
+            (string) $this->sentRequest()->getUri()
+        );
+    }
+
+    public function testGetLabelNamesFollowsPaginationAndIncludesGroupLabels(): void
+    {
+        $page = static fn(int $count, int $first) => array_map(static fn(int $i) => ['name' => "label$i"], range($first, $first + $count - 1));
+        $names = $this->client(self::json($page(100, 0)), self::json($page(2, 100)))->getLabelNames('project/tool');
+
+        self::assertCount(102, $names);
+        self::assertSame('label101', $names[101]);
+        self::assertCount(2, $this->history);
+        $query = self::query($this->sentRequest(1));
+        self::assertSame('2', $query['page']);
+        self::assertSame('true', $query['include_ancestor_groups']);
+    }
+
     public function testGetIssueNotesStopsAfterAShortPage(): void
     {
         $notes = $this->client(self::json(self::notes(5)))->getIssueNotes('project/drupal', 12);
@@ -270,6 +345,35 @@ class ClientTest extends TestCase
             'https://git.drupalcode.org/api/v4/projects/project%2Fdrupal/issues/2',
             (string) $this->sentRequest(1)->getUri()
         );
+    }
+
+    public function testGetIssuesByIidRetriesWithoutTokenAfterUnauthorized(): void
+    {
+        $issues = $this->client(
+            new Response(401),
+            self::json(['iid' => 1, 'title' => 'Public work item']),
+        )->getIssuesByIid('project/drupal', [1]);
+
+        self::assertInstanceOf(GitLabIssue::class, $issues[1]);
+        self::assertSame('Public work item', $issues[1]->title);
+        self::assertCount(2, $this->history);
+        self::assertSame('Bearer test-token', $this->sentRequest(0)->getHeaderLine('Authorization'));
+        $retry = $this->sentRequest(1);
+        self::assertFalse($retry->hasHeader('Authorization'));
+        self::assertSame('DrupalOrgCli/0.0.1', $retry->getHeaderLine('User-Agent'));
+        self::assertSame(
+            'https://git.drupalcode.org/api/v4/projects/project%2Fdrupal/issues/1',
+            (string) $retry->getUri()
+        );
+    }
+
+    public function testGetIssuesByIidReturnsNullWhenAnonymousRetryFails(): void
+    {
+        $issues = $this->client(new Response(401), new Response(404))
+            ->getIssuesByIid('project/drupal', [1]);
+
+        self::assertNull($issues[1]);
+        self::assertCount(2, $this->history);
     }
 
     public function testGetIssuesByIidSendsNothingForNoIids(): void

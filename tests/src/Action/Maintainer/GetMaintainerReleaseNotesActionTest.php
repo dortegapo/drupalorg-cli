@@ -52,6 +52,20 @@ class GetMaintainerReleaseNotesActionTest extends TestCase
         $run(['git', 'add', 'README.md']);
         $run(['git', 'commit', '-m', 'Issue #1234567: Fix the thing by testuser:']);
         $run(['git', 'tag', '1.1.0']);
+        $run(['git', 'branch', 'release-branch']);
+
+        // Commits with no issue ID, one of them merged from a branch + tag 1.2.0
+        $mainBranch = trim((new Process(['git', 'branch', '--show-current'], self::$tmpDir))->mustRun()->getOutput());
+        $run(['git', 'checkout', '-b', 'docs']);
+        file_put_contents(self::$tmpDir . '/CONTRIBUTING.md', 'Docs');
+        $run(['git', 'add', 'CONTRIBUTING.md']);
+        $run(['git', 'commit', '-m', 'Add contributing guide']);
+        $run(['git', 'checkout', $mainBranch]);
+        file_put_contents(self::$tmpDir . '/README.md', 'Updated again');
+        $run(['git', 'add', 'README.md']);
+        $run(['git', 'commit', '-m', 'Update the README']);
+        $run(['git', 'merge', '--no-ff', '-m', "Merge branch 'docs'", 'docs']);
+        $run(['git', 'tag', '1.2.0']);
 
         $git = new Git();
         self::$gitRepo = $git->open(self::$tmpDir);
@@ -79,28 +93,54 @@ class GetMaintainerReleaseNotesActionTest extends TestCase
 
     public function testInvokeThrowsOnInvalidRef1(): void
     {
-        $repository = $this->createMock(GitRepository::class);
-        $repository->method('getTags')->willReturn(['1.0.0', '1.1.0']);
-
         $client = $this->createMock(Client::class);
         $action = new GetMaintainerReleaseNotesAction($client);
 
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('The invalid-tag tag is not valid.');
-        $action($repository, self::$tmpDir, 'invalid-tag', '1.1.0');
+        $this->expectExceptionMessage('invalid-tag is not a tag, branch, or commit in this repository.');
+        $action(self::$gitRepo, self::$tmpDir, 'invalid-tag', '1.1.0');
     }
 
     public function testInvokeThrowsOnInvalidRef2(): void
     {
-        $repository = $this->createMock(GitRepository::class);
-        $repository->method('getTags')->willReturn(['1.0.0', '1.1.0']);
-
         $client = $this->createMock(Client::class);
         $action = new GetMaintainerReleaseNotesAction($client);
 
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('The invalid-ref2 tag is not valid.');
-        $action($repository, self::$tmpDir, '1.0.0', 'invalid-ref2');
+        $this->expectExceptionMessage('invalid-ref2 is not a tag, branch, or commit in this repository.');
+        $action(self::$gitRepo, self::$tmpDir, '1.0.0', 'invalid-ref2');
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function ref2Provider(): array
+    {
+        return [
+            'tag' => ['1.1.0'],
+            'branch' => ['release-branch'],
+            'sha' => ['sha'],
+        ];
+    }
+
+    #[DataProvider('ref2Provider')]
+    public function testInvokeAcceptsTagBranchOrSha(string $ref2): void
+    {
+        // Data providers run before setUpBeforeClass(), so the SHA is looked up here.
+        if ($ref2 === 'sha') {
+            $ref2 = trim((new Process(['git', 'rev-parse', '1.1.0'], self::$tmpDir))->mustRun()->getOutput());
+        }
+        $client = $this->makeClientWithMockResponses([
+            new Response(200, [], json_encode(['list' => []])),          // project lookup (null → legacy)
+            new Response(200, [], json_encode(['data' => []])),          // contributors (empty)
+            new Response(200, [], json_encode(['nid' => '1234567', 'title' => 'Fix the thing', 'field_issue_category' => 1])), // issue details
+        ]);
+
+        $action = new GetMaintainerReleaseNotesAction($client);
+        $result = $action(self::$gitRepo, self::$tmpDir, '1.0.0', $ref2);
+
+        self::assertSame($ref2, $result->ref2);
+        self::assertSame(['1234567'], $result->nidList);
     }
 
     public function testInvokeRef2HeadAllowed(): void
@@ -146,6 +186,25 @@ class GetMaintainerReleaseNotesActionTest extends TestCase
         self::assertArrayHasKey('testuser', $result->contributors);
         // No change records (projectId returned null)
         self::assertSame([], $result->changeRecords);
+        self::assertSame([], $result->otherCommits);
+    }
+
+    public function testInvokeListsCommitsWithoutIssueIds(): void
+    {
+        $client = $this->makeClientWithMockResponses([
+            new Response(200, [], json_encode(['list' => []])),          // project lookup (null → legacy)
+            new Response(200, [], json_encode(['data' => []])),
+            new Response(200, [], json_encode([])),
+        ]);
+
+        $action = new GetMaintainerReleaseNotesAction($client);
+        $result = $action(self::$gitRepo, self::$tmpDir, '1.1.0', '1.2.0');
+
+        self::assertSame([], $result->categorizedChanges);
+        self::assertSame([], $result->nidList);
+        // The merge commit is left out; git log lists newest first.
+        self::assertSame(['Update the README', 'Add contributing guide'], $result->otherCommits);
+        self::assertSame(['Update the README', 'Add contributing guide'], $result->jsonSerialize()['other_commits']);
     }
 
     public function testInvokeGitLabWorkItem(): void
@@ -183,9 +242,10 @@ class GetMaintainerReleaseNotesActionTest extends TestCase
             'https://git.drupalcode.org/project/canvas/-/work_items/1234567',
             $result->issueLinks[1234567]
         );
+        self::assertSame([], $result->unresolvedIssueIds);
     }
 
-    public function testInvokeGitLabWorkItemFallsBackToCanonicalLink(): void
+    public function testInvokeGitLabWorkItemFallsBackToWorkItemLink(): void
     {
         $client = $this->makeClientWithMockResponses([
             new Response(200, [], json_encode(['list' => [[
@@ -197,7 +257,8 @@ class GetMaintainerReleaseNotesActionTest extends TestCase
             new Response(200, [], json_encode(['list' => []])),
         ]);
 
-        // GitLab fetch fails for the iid (null), so the canonical link is used.
+        // GitLab fetch fails for the iid (null), so the link is built from the
+        // project and iid instead of the web_url.
         $gitLabClient = $this->createMock(GitLabClient::class);
         $gitLabClient->method('getIssuesByIid')->willReturn([1234567 => null]);
 
@@ -206,9 +267,10 @@ class GetMaintainerReleaseNotesActionTest extends TestCase
 
         self::assertTrue($result->isGitLab);
         self::assertSame(
-            'https://www.drupal.org/project/canvas/issues/1234567',
+            'https://git.drupalcode.org/project/canvas/-/work_items/1234567',
             $result->issueLinks[1234567]
         );
+        self::assertSame(['1234567'], $result->unresolvedIssueIds);
     }
 
     public function testJsonSerialize(): void
