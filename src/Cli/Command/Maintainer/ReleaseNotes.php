@@ -86,7 +86,7 @@ class ReleaseNotes extends Command
 
         $format = $this->stdIn->getOption('format');
 
-        $action = new GetMaintainerReleaseNotesAction($this->client);
+        $action = $this->createAction();
         try {
             $result = $action($this->repository, $this->cwd, $ref1, $ref2);
         } catch (\InvalidArgumentException $e) {
@@ -95,6 +95,14 @@ class ReleaseNotes extends Command
         } catch (\RuntimeException $e) {
             $this->stdOut->writeln($e->getMessage());
             return 1;
+        }
+
+        if ($result->unresolvedIssueIds !== []) {
+            $this->stdErr->writeln(sprintf(
+                '<comment>Could not load %d work item(s) from GitLab: #%s. Their links still point to the work item, but their category comes from the commit message, so check it before publishing.</comment>',
+                count($result->unresolvedIssueIds),
+                implode(', #', $result->unresolvedIssueIds)
+            ));
         }
 
         $project = $result->project;
@@ -145,7 +153,15 @@ class ReleaseNotes extends Command
                     $this->stdOut->writeln('');
                     foreach ($changeCategoryItems as $nid => $change) {
                         $link = $result->isGitLab ? ($result->issueLinks[$nid] ?? null) : null;
-                        $this->stdOut->writeln(sprintf('* %s', $this->formatLine($change, $format, $link)));
+                        $this->stdOut->writeln(sprintf('* %s', $this->formatLine($change, $format, $link)), OutputInterface::OUTPUT_RAW);
+                    }
+                    $this->stdOut->writeln('');
+                }
+                if ($result->otherCommits !== []) {
+                    $this->stdOut->writeln('#### Other commits');
+                    $this->stdOut->writeln('');
+                    foreach ($result->otherCommits as $title) {
+                        $this->stdOut->writeln(sprintf('* %s', $title), OutputInterface::OUTPUT_RAW);
                     }
                     $this->stdOut->writeln('');
                 }
@@ -154,9 +170,9 @@ class ReleaseNotes extends Command
                     $this->stdOut->writeln('');
                     foreach ($result->changeRecords as $record) {
                         if ($record->url !== '') {
-                            $this->stdOut->writeln(sprintf('* [%s](%s)', $record->title, $record->url));
+                            $this->stdOut->writeln(sprintf('* [%s](%s)', $record->title, $record->url), OutputInterface::OUTPUT_RAW);
                         } else {
-                            $this->stdOut->writeln(sprintf('* %s', $record->title));
+                            $this->stdOut->writeln(sprintf('* %s', $record->title), OutputInterface::OUTPUT_RAW);
                         }
                     }
                     $this->stdOut->writeln('');
@@ -181,7 +197,8 @@ class ReleaseNotes extends Command
                                 array_keys($result->contributors)
                             )
                         )
-                    )
+                    ),
+                    OutputInterface::OUTPUT_RAW
                 );
                 $this->stdOut->writeln('<h3>Changelog</h3>');
                 $this->stdOut->writeln(
@@ -193,9 +210,10 @@ class ReleaseNotes extends Command
                 $this->stdOut->writeln(
                     sprintf(
                         '<p>Changes since <a href="%s">%s</a>:</p>',
-                        $ref1url,
-                        $ref1
-                    )
+                        htmlspecialchars($ref1url),
+                        htmlspecialchars($ref1)
+                    ),
+                    OutputInterface::OUTPUT_RAW
                 );
 
                 foreach ($result->categorizedChanges as $changeCategory => $changeCategoryItems) {
@@ -206,8 +224,18 @@ class ReleaseNotes extends Command
                     foreach ($changeCategoryItems as $nid => $change) {
                         $link = $result->isGitLab ? ($result->issueLinks[$nid] ?? null) : null;
                         $this->stdOut->writeln(
-                            sprintf('  <li>%s</li>', $this->formatLine($change, $format, $link))
+                            sprintf('  <li>%s</li>', $this->formatLine($change, $format, $link)),
+                            OutputInterface::OUTPUT_RAW
                         );
+                    }
+                    $this->stdOut->writeln('</ul>');
+                }
+
+                if ($result->otherCommits !== []) {
+                    $this->stdOut->writeln('<h4>Other commits</h4>');
+                    $this->stdOut->writeln('<ul>');
+                    foreach ($result->otherCommits as $title) {
+                        $this->stdOut->writeln(sprintf('  <li>%s</li>', htmlspecialchars($title)), OutputInterface::OUTPUT_RAW);
                     }
                     $this->stdOut->writeln('</ul>');
                 }
@@ -230,12 +258,21 @@ class ReleaseNotes extends Command
         return 0;
     }
 
+    protected function createAction(): GetMaintainerReleaseNotesAction
+    {
+        return new GetMaintainerReleaseNotesAction($this->client);
+    }
+
     protected function formatUsername(string $user, string $format): string
     {
         $baseUrl = 'https://www.drupal.org/u/%1$s';
         $userAlias = str_replace(' ', '-', mb_strtolower($user));
         if ($format === 'html') {
-            $replacement = '<a href="' . $baseUrl . '">%2$s</a>';
+            return sprintf(
+                '<a href="%s">%s</a>',
+                htmlspecialchars(sprintf($baseUrl, $userAlias)),
+                htmlspecialchars($user)
+            );
         } elseif ($format === 'markdown' || $format === 'md') {
             $replacement = '[%2$s](' . $baseUrl . ')';
         } else {
@@ -249,6 +286,12 @@ class ReleaseNotes extends Command
         // A resolved $link (GitLab work item or canonical issue URL) overrides the
         // default; otherwise each "#nid" links to its own global node. The URL is
         // emitted via a callback, never interpolated into the regex replacement.
+        if ($format === 'html') {
+            // Escape the commit title before adding the links. ENT_NOQUOTES
+            // because quotes don't need escaping in text, and `&#039;` would
+            // match "#nid" below.
+            $value = htmlspecialchars($value, ENT_NOQUOTES);
+        }
         return preg_replace_callback(
             '/#(\d+)/S',
             static function (array $matches) use ($format, $link): string {

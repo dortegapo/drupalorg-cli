@@ -11,6 +11,10 @@ use mglaman\DrupalOrg\Project\ModuleReviewAnalyzer;
 use mglaman\DrupalOrg\Project\ModuleReviewAnalyzerFactory;
 use mglaman\DrupalOrg\Project\ModuleReviewPdfReportWriter;
 use mglaman\DrupalOrg\Project\ModuleReviewSourceSelector;
+use mglaman\DrupalOrg\Project\ModuleContext;
+use mglaman\DrupalOrg\Project\ModuleReviewResult;
+use mglaman\DrupalOrg\Project\PreparedModuleSource;
+use mglaman\DrupalOrg\Project\SourceCoverage;
 use Symfony\Component\Console\Helper\QuestionHelper;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -27,6 +31,7 @@ final class ModuleReviewWorkflow
      * @param \Closure|null $sourcePreparer
      * @param \Closure|null $moduleAnalyzer
      * @param \Closure|null $pdfWriter
+     * @param ProjectPublishProgressRenderer|null $progress
      */
     public function __construct(
         private readonly Client $client,
@@ -35,27 +40,17 @@ final class ModuleReviewWorkflow
         private readonly ?\Closure $sourcePreparer = null,
         private readonly ?\Closure $moduleAnalyzer = null,
         private readonly ?\Closure $pdfWriter = null,
+        private readonly ?ProjectPublishProgressRenderer $progress = null,
     ) {
     }
 
-    /**
-     * @param array{
-     *     resolvedPath: string,
-     *     moduleName: string,
-     *     infoFile: string,
-     *     projectRoot: ?string,
-     *     webRoot: ?string
-     * } $module
-     * @param array{name: string, type: string, coreVersionRequirement: string, dependencies: list<string>} $moduleInfo
-     */
     public function run(
         InputInterface $input,
         OutputInterface $output,
         QuestionHelper $helper,
-        array $module,
-        array $moduleInfo,
+        ModuleContext $module,
     ): ModuleReviewWorkflowResult {
-        $runtime = $this->resolveDrupalRuntime($module['projectRoot']);
+        $runtime = $this->resolveDrupalRuntime($module->location->projectRoot);
         if ($runtime === null) {
             $output->writeln('Drupal AI review is not available for this project environment.');
 
@@ -78,28 +73,34 @@ final class ModuleReviewWorkflow
 
         $this->writeConsent($output, $aiContext);
         if (!(bool) $helper->ask($input, $output, new ConfirmationQuestion(
-            'Run AI-assisted contribution review? [y/N] ',
+            '<fg=yellow;options=bold>Run AI-assisted contribution review?</> [y/N] ',
             false,
         ))) {
             return new ModuleReviewWorkflowResult(true, $runtime, null);
         }
 
-        $output->writeln('Preparing module source...');
+        $progress = $this->progress ?? new ProjectPublishProgressRenderer($output);
+        $progress->registerReviewPhases();
+        $progress->start(ProjectPublishProgressRenderer::PREPARING_SOURCE);
         try {
-            $preparedSource = $this->prepareModuleSource($module['resolvedPath']);
+            $preparedSource = $this->prepareModuleSource($module->location->resolvedPath);
         } catch (\RuntimeException) {
-            $output->writeln('AI-assisted contribution review could not prepare the module source.');
+            $progress->fail(ProjectPublishProgressRenderer::PREPARING_SOURCE);
+            $progress->warning('Preparing module source... failed');
 
             return new ModuleReviewWorkflowResult(true, $runtime, null);
         }
 
         $selector = new ModuleReviewSourceSelector();
-        $eligibleBytes = $preparedSource['totalBytes'];
-        $output->writeln(sprintf(
-            'Eligible module source: %s across %d files.',
-            $this->formatKilobytes($eligibleBytes),
-            count($preparedSource['files']),
-        ));
+        $eligibleBytes = $preparedSource->totalBytes;
+        $progress->complete(ProjectPublishProgressRenderer::PREPARING_SOURCE);
+        if ($output->isVerbose()) {
+            $progress->detail(sprintf(
+                'Eligible source: %s across %d files.',
+                $this->formatKilobytes($eligibleBytes),
+                count($preparedSource->files),
+            ));
+        }
 
         $sourceBudget = null;
         if ($eligibleBytes > ModuleReviewSourceSelector::DEFAULT_BUDGET_BYTES) {
@@ -111,72 +112,91 @@ final class ModuleReviewWorkflow
             }
         }
 
-        $selection = $selector->select($preparedSource['files'], $sourceBudget);
-        $preparedSource['files'] = $selection['files'];
-        $preparedSource['totalBytes'] = $selection['selectedBytes'];
-        $preparedSource['coverage'] = $selection['coverage'];
+        $selection = $selector->select($preparedSource->files, $sourceBudget);
+        $preparedSource = $preparedSource->withSelection(
+            $selection['files'],
+            $selection['selectedBytes'],
+            SourceCoverage::fromArray($selection['coverage']),
+        );
         if ($selection['coverage']['mode'] === 'selected') {
-            $output->writeln('Selecting functionally relevant source...');
-            $output->writeln(sprintf(
-                'Selected: %s across %d files.',
-                $this->formatKilobytes($selection['selectedBytes']),
-                count($selection['files']),
-            ));
-            $output->writeln(sprintf(
-                'Omitted due to source budget: %d files.',
-                count($selection['omitted']),
-            ));
-        } else {
-            $output->writeln('Source mode: Full module.');
+            if ($output->isVerbose()) {
+                $output->writeln(sprintf(
+                    '<comment>Selected source: %s across %d files.</comment>',
+                    $this->formatKilobytes($selection['selectedBytes']),
+                    count($selection['files']),
+                ));
+                $output->writeln(sprintf(
+                    '<comment>Omitted due to source budget: %d files.</comment>',
+                    count($selection['omitted']),
+                ));
+            }
+        } elseif ($output->isVerbose()) {
+            $output->writeln('<comment>Source mode: Full module.</comment>');
         }
 
-        $progressRenderer = new ModuleReviewProgressRenderer($output);
-        $progress = static function (string $event, array $context) use ($progressRenderer): void {
+        $progressRenderer = new ModuleReviewProgressRenderer($progress);
+        $eventProgress = static function (string $event, array $context) use ($progressRenderer): void {
             $progressRenderer->handle($event, $context);
         };
         try {
-            $result = $this->analyzeModule(
-                $module['resolvedPath'],
-                $module['moduleName'],
+            $analysis = $this->analyzeModule(
+                $module->location->resolvedPath,
+                $module->location->machineName,
                 $runtime,
-                $progress,
-                $moduleInfo['name'],
+                $eventProgress,
+                $module->info->name,
                 $preparedSource,
+                $module->info->coreVersionRequirement,
             );
-        } finally {
+        } catch (\Throwable $exception) {
             $progressRenderer->finishOnFailure();
+            throw $exception;
         }
+        $progressRenderer->finishOnFailure($analysis);
 
         $pdfPath = null;
-        $output->writeln('Generating PDF report...');
+        $progress->start(ProjectPublishProgressRenderer::GENERATING_REVIEW_REPORT);
         try {
-            $pdfPath = $this->writeModuleReviewPdf($result, $module, $moduleInfo);
-            $output->writeln('PDF report generated.');
-        } catch (\Throwable) {
-            $output->writeln('<comment>Could not generate the PDF review report.</comment>');
-            $output->writeln('The AI review results are still available in the terminal summary.');
+            $pdfPath = $this->writeModuleReviewPdf($analysis->toArray(), $module);
+            $progress->complete(ProjectPublishProgressRenderer::GENERATING_REVIEW_REPORT);
+        } catch (\Exception) {
+            $progress->fail(ProjectPublishProgressRenderer::GENERATING_REVIEW_REPORT);
+            $progress->warning('PDF report could not be generated.');
+            $progress->warning('Review results are still available above.');
         }
-        (new ModuleReviewSummaryRenderer($output))->render($result, $pdfPath);
+        // The progress renderer owns a console section. Clear it before writing
+        // the summary so the section is not emitted a second time around it.
+        $progress->suspend();
+        (new ModuleReviewSummaryRenderer($output))->render($analysis->toArray(), $pdfPath);
 
+        $assessmentStatus = is_string($analysis->assessment['status'] ?? null)
+            ? $analysis->assessment['status']
+            : null;
+        $continueDefault = in_array($assessmentStatus, ['candidate', 'candidate_with_changes'], true);
+        $continuePrompt = $continueDefault
+            ? '<fg=yellow;options=bold>Continue with project publishing?</> [Y/n] '
+            : '<fg=yellow;options=bold>Continue with project publishing?</> [y/N] ';
+
+        $output->writeln('');
         if (!(bool) $helper->ask($input, $output, new ConfirmationQuestion(
-            'Continue with project publishing? [y/N] ',
-            false,
+            $continuePrompt,
+            $continueDefault,
         ))) {
             $output->writeln('Project publishing cancelled.');
 
             return new ModuleReviewWorkflowResult(
                 false,
                 $runtime,
-                $result,
-                $this->sourceCoverage($result),
+                $analysis,
+                $this->sourceCoverage($analysis),
             );
         }
 
         return new ModuleReviewWorkflowResult(
             true,
             $runtime,
-            $result,
-            $this->sourceCoverage($result),
+            $analysis,
+            $this->sourceCoverage($analysis),
         );
     }
 
@@ -186,79 +206,55 @@ final class ModuleReviewWorkflow
     private function writeConsent(OutputInterface $output, array $aiContext): void
     {
         $output->writeln('');
-        $output->writeln('Optional AI-assisted contribution review');
+        $output->writeln('<fg=cyan;options=bold>AI CONTRIBUTION REVIEW</>');
         $output->writeln('');
-        $output->writeln('Before publishing, drupalorg-cli can analyze this module to:');
-        $output->writeln('  - understand its purpose and reusable capabilities;');
-        $output->writeln('  - assess whether it is reusable enough for Drupal.org contribution;');
-        $output->writeln('  - identify changes that may be needed before contributing it;');
-        $output->writeln('  - search Drupal.org for existing projects with similar functionality;');
-        $output->writeln('  - compare those projects with this module for possible functional overlap;');
-        $output->writeln('  - generate a PDF report with the findings.');
+        $output->writeln('Analyzes the selected module source and searches Drupal.org for');
+        $output->writeln('potentially overlapping projects.');
         $output->writeln('');
-        $output->writeln('The review normally uses two AI requests:');
-        $output->writeln('  1. Module analysis.');
-        $output->writeln('  2. Semantic comparison against Drupal.org candidates.');
-        $output->writeln('');
-        $output->writeln('Drupal.org project searches are performed directly against Drupal.org.');
-        $output->writeln('The AI does not browse Drupal.org or invent the candidate project list.');
-        $output->writeln('The module name and generated search queries are sent to Drupal.org public project search.');
-        $output->writeln('Module source code is not sent to Drupal.org for this search.');
-        $output->writeln('');
-        $output->writeln('Only the selected module is analyzed.');
-        $output->writeln('Its source code will be sent to the configured Drupal AI provider:');
-        $output->writeln(sprintf('  Provider: %s', $aiContext['providerId']));
-        $output->writeln(sprintf('  Model: %s', $aiContext['modelId']));
-        $output->writeln('');
-        $output->writeln('The CLI excludes known sensitive files and performs best-effort local redaction');
-        $output->writeln('of common secrets before sending source code. Files from other modules, vendor,');
-        $output->writeln('or unrelated project directories are not intentionally included.');
-        $output->writeln('');
-        $output->writeln('The PDF is generated locally from the structured review results.');
-        $output->writeln('Generating the PDF itself does not make an additional AI request.');
-        $output->writeln('');
-        $output->writeln('The analysis may consume tokens from your configured AI provider.');
-        $output->writeln('The review is advisory only. Its result will not prevent you from continuing with project publishing.');
+        $output->writeln('The review is advisory only and may consume AI-provider tokens.');
+        $output->writeln(sprintf('Provider: %s / %s', $aiContext['providerId'], $aiContext['modelId']));
+        $output->writeln('Selected module source is sent to the configured AI provider.');
+        $output->writeln('Local secret redaction is best effort and cannot guarantee complete removal.');
+        if ($output->isVerbose()) {
+            $output->writeln('');
+            $output->writeln('<comment>Review details</comment>');
+            $output->writeln('<comment>Two AI requests are used: characterization and candidate comparison.</comment>');
+            $output->writeln('<comment>The candidate list comes from Drupal.org project search, not from the AI.</comment>');
+            $output->writeln('<comment>A PDF report is generated locally from the structured results.</comment>');
+        }
     }
 
-    /**
-     * @param array{resolvedPath: string, moduleName: string, projectRoot: ?string, infoFile: string, webRoot: ?string} $module
-     * @param array{name: string, type: string, coreVersionRequirement: string, dependencies: list<string>} $moduleInfo
-     * @param array<string, mixed> $result
-     */
-    private function writeModuleReviewPdf(array $result, array $module, array $moduleInfo): string
+    /** @param array<string, mixed> $result */
+    private function writeModuleReviewPdf(array $result, ModuleContext $module): string
     {
         $targetPath = $this->moduleReviewPdfPath($module);
         if ($this->pdfWriter !== null) {
             return ($this->pdfWriter)($targetPath, $result, [
-                'machineName' => $module['moduleName'],
-                'name' => $moduleInfo['name'],
-                'type' => $moduleInfo['type'],
-                'coreVersionRequirement' => $moduleInfo['coreVersionRequirement'],
+                'machineName' => $module->location->machineName,
+                'name' => $module->info->name,
+                'type' => $module->info->type,
+                'coreVersionRequirement' => $module->info->coreVersionRequirement,
             ]);
         }
 
         (new ModuleReviewPdfReportWriter())->write($targetPath, $result, [
-            'machineName' => $module['moduleName'],
-            'name' => $moduleInfo['name'],
-            'type' => $moduleInfo['type'],
-            'coreVersionRequirement' => $moduleInfo['coreVersionRequirement'],
+            'machineName' => $module->location->machineName,
+            'name' => $module->info->name,
+            'type' => $module->info->type,
+            'coreVersionRequirement' => $module->info->coreVersionRequirement,
         ]);
 
         return $targetPath;
     }
 
-    /**
-     * @param array{resolvedPath: string, moduleName: string, projectRoot: ?string} $module
-     */
-    private function moduleReviewPdfPath(array $module): string
+    private function moduleReviewPdfPath(ModuleContext $module): string
     {
-        $directory = $module['projectRoot'];
+        $directory = $module->location->projectRoot;
         if ($directory === null || !is_dir($directory)) {
             $directory = getcwd();
         }
         if ($directory === false || $directory === '') {
-            $directory = dirname($module['resolvedPath']);
+            $directory = dirname($module->location->resolvedPath);
         }
 
         $directory = rtrim($directory, '/\\');
@@ -266,7 +262,7 @@ final class ModuleReviewWorkflow
             $directory = DIRECTORY_SEPARATOR;
         }
 
-        return $directory . DIRECTORY_SEPARATOR . $module['moduleName']
+        return $directory . DIRECTORY_SEPARATOR . $module->location->machineName
             . '-drupalorg-contribution-review.pdf';
     }
 
@@ -297,12 +293,16 @@ final class ModuleReviewWorkflow
     }
 
     /**
-     * @return array<string, mixed>
+     * @return PreparedModuleSource
      */
-    private function prepareModuleSource(string $modulePath): array
+    private function prepareModuleSource(string $modulePath): PreparedModuleSource
     {
         if ($this->sourcePreparer !== null) {
-            return ($this->sourcePreparer)($modulePath);
+            $preparedSource = ($this->sourcePreparer)($modulePath);
+
+            return $preparedSource instanceof PreparedModuleSource
+                ? $preparedSource
+                : PreparedModuleSource::fromArray($preparedSource);
         }
 
         return $this->getAnalyzer()->prepareSource($modulePath);
@@ -310,9 +310,9 @@ final class ModuleReviewWorkflow
 
     /**
      * @param array{type: 'ddev'|'lando'|'local-drush', workingDirectory: string, command: list<string>} $runtime
-     * @param array<string, mixed> $preparedSource
+     * @param PreparedModuleSource $preparedSource
      *
-     * @return array<string, mixed>
+     * @return ModuleReviewResult
      */
     private function analyzeModule(
         string $modulePath,
@@ -320,17 +320,29 @@ final class ModuleReviewWorkflow
         array $runtime,
         callable $progress,
         string $humanName,
-        array $preparedSource,
-    ): array {
+        PreparedModuleSource $preparedSource,
+        string $coreVersionRequirement,
+    ): ModuleReviewResult {
         if ($this->moduleAnalyzer !== null) {
-            return ($this->moduleAnalyzer)(
+            $result = ($this->moduleAnalyzer)(
                 $modulePath,
                 $machineName,
                 $runtime,
                 $progress,
                 $humanName,
                 $preparedSource,
+                $coreVersionRequirement,
             );
+
+            if ($result instanceof ModuleReviewResult) {
+                return $result;
+            }
+
+            if (!is_array($result)) {
+                throw new \RuntimeException('Module review analyzer returned an invalid result.');
+            }
+
+            return ModuleReviewResult::fromArray($result);
         }
 
         return $this->getAnalyzer()->analyze(
@@ -340,6 +352,7 @@ final class ModuleReviewWorkflow
             $progress,
             $humanName,
             $preparedSource,
+            $coreVersionRequirement,
         );
     }
 
@@ -365,22 +378,19 @@ final class ModuleReviewWorkflow
             $choice = (string) $choiceNumber;
             $kilobytes = intdiv($budget, 1024);
             $label = $choiceNumber === 1
-                ? sprintf('%d KiB — Recommended', $kilobytes)
-                : sprintf('%d KiB', $kilobytes);
-            $description = $choiceNumber === 1
-                ? 'Analyze a relevance-selected subset of the module. Lowest token usage.'
-                : 'Analyze a larger relevance-selected subset. Higher coverage and token usage.';
+                ? sprintf('%d KiB  Recommended · lowest token usage', $kilobytes)
+                : sprintf('%d KiB  More coverage', $kilobytes);
             $optionLines[] = sprintf('  %s. %s', $choice, $label);
-            $optionLines[] = '     ' . $description;
             $choiceValues[$choice] = $budget;
             ++$choiceNumber;
         }
 
         $fullChoice = (string) $choiceNumber;
-        $optionLines[] = sprintf('  %s. Full module — %s', $fullChoice, $this->formatKilobytes($eligibleBytes));
-        $optionLines[] = '     Send all eligible module source.';
-        $optionLines[] = '     Significantly higher token usage and may exceed the configured model\'s context limit.';
-        $optionLines[] = '     Sending the complete module may consume substantially more tokens and may exceed the configured model\'s context window.';
+        $optionLines[] = sprintf(
+            '  %s. Full module (%s)  Highest coverage · may exceed model context',
+            $fullChoice,
+            $this->formatKilobytes($eligibleBytes),
+        );
         $choiceValues[$fullChoice] = null;
         ++$choiceNumber;
 
@@ -389,9 +399,9 @@ final class ModuleReviewWorkflow
         $choiceValues[$cancelChoice] = false;
 
         $question = new Question(
-            "Choose how much source to send to the configured AI provider:\n\n"
+            "<fg=yellow;options=bold>Choose source coverage:</>\n\n"
             . implode("\n", $optionLines)
-            . "\n\nSelection [1]: ",
+            . "\n\n<fg=yellow;options=bold>Selection [1]:</> ",
             '1',
         );
         $question->setValidator(static function (mixed $selected) use ($choiceValues): int|false|null {
@@ -416,13 +426,9 @@ final class ModuleReviewWorkflow
         return rtrim(rtrim($value, '0'), '.') . ' KiB';
     }
 
-    /**
-     * @param array<string, mixed> $analysisResult
-     */
-    private function sourceCoverage(array $analysisResult): string
+    private function sourceCoverage(ModuleReviewResult $analysisResult): string
     {
-        $source = $analysisResult['source'] ?? null;
-        $coverage = is_array($source) ? $source['coverage'] ?? null : null;
+        $coverage = $analysisResult->source['coverage'] ?? null;
 
         return is_array($coverage) && ($coverage['mode'] ?? null) === 'selected' ? 'partial' : 'full';
     }

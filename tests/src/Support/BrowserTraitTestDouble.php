@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace mglaman\DrupalOrg\Tests\Support;
 
+use mglaman\DrupalOrg\Browser\BrowserPlatformDetector;
+use mglaman\DrupalOrgCli\Browser\BrowserLauncher;
 use mglaman\DrupalOrgCli\BrowserTrait;
 use Symfony\Component\Console\Output\OutputInterface;
 
@@ -11,14 +13,10 @@ final class BrowserTraitTestDouble
 {
     use BrowserTrait;
 
-    /**
-     * @var list<array{string, string}>
-     */
+    /** @var list<array{string, string}> */
     public array $launches = [];
 
-    /**
-     * @param list<string> $availableBrowsers
-     */
+    /** @param list<string> $availableBrowsers */
     public function __construct(
         private readonly array $availableBrowsers,
         private readonly bool $windowsSubsystemForLinux,
@@ -26,29 +24,29 @@ final class BrowserTraitTestDouble
     ) {
     }
 
-    public function defaultBrowser(): ?string
+    public function open(string $url, OutputInterface $stdErr, OutputInterface $stdOut, ?string $displayUrl = null): bool
     {
-        return $this->getDefaultBrowser();
+        return $this->openUrl($url, $stdErr, $stdOut, $displayUrl);
     }
 
-    public function open(string $url, OutputInterface $stdErr, OutputInterface $stdOut): void
+    protected function browserLauncher(): BrowserLauncher
     {
-        $this->openUrl($url, $stdErr, $stdOut);
-    }
+        return new BrowserLauncher(
+            new BrowserPlatformDetector('Linux', $this->windowsSubsystemForLinux ? ['WSL_INTEROP' => '1'] : [], ''),
+            function (array $command): bool {
+                $browser = $command[0] === 'cmd.exe' ? 'cmd.exe' : ($command[1] ?? $command[0] ?? '');
 
-    protected function isWindowsSubsystemForLinux(): bool
-    {
-        return $this->windowsSubsystemForLinux;
-    }
+                return in_array($browser, $this->availableBrowsers, true);
+            },
+            function (array $command): bool {
+                $target = (string) end($command);
+                if ($command[0] === 'cmd.exe' && preg_match('/"([^"]+)"$/', $target, $matches) === 1) {
+                    $target = $matches[1];
+                }
+                $this->launches[] = [$command[0], $target];
 
-    protected function browserCommandExists(string $browser): bool
-    {
-        return in_array($browser, $this->availableBrowsers, true);
-    }
-
-    protected function launchBrowser(string $browser, string $url): bool
-    {
-        $this->launches[] = [$browser, $url];
-        return $this->launchResult;
+                return $this->launchResult;
+            },
+        );
     }
 }

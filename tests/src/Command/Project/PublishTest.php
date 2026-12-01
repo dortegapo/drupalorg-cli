@@ -7,9 +7,19 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
 use mglaman\DrupalOrg\Action\Project\GenerateProjectMetadataAction;
+use mglaman\DrupalOrg\Action\Project\InspectDrupalOrgGitAccessAction;
 use mglaman\DrupalOrg\Client;
 use mglaman\DrupalOrg\Project\ModuleReviewAnalyzerFactory;
+use mglaman\DrupalOrg\Project\PreparedModuleSource;
+use mglaman\DrupalOrg\Action\Project\InspectProjectRepositoryAction;
+use mglaman\DrupalOrg\Action\Project\InspectProjectSourceAction;
+use mglaman\DrupalOrg\Action\Project\InspectLocalProjectSourceAction;
+use mglaman\DrupalOrg\Project\ProjectRepositoryUrls;
+use mglaman\DrupalOrg\Result\Project\ProjectRepositoryResult;
+use mglaman\DrupalOrg\Result\Project\ProjectLocalSourceResult;
+use mglaman\DrupalOrg\Result\Project\ProjectSourceStatusResult;
 use mglaman\DrupalOrgCli\Application;
+use mglaman\DrupalOrgCli\Browser\BrowserLauncher;
 use mglaman\DrupalOrgCli\Command\Project\DrupalOrgProjectCreationHandoff;
 use mglaman\DrupalOrgCli\Command\Project\ModuleReviewWorkflow;
 use mglaman\DrupalOrgCli\Command\Project\Publish;
@@ -21,6 +31,7 @@ use Symfony\Component\Console\Helper\QuestionHelper;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Process\Process;
 
 #[CoversClass(Publish::class)]
 class PublishTest extends TestCase
@@ -33,6 +44,10 @@ class PublishTest extends TestCase
     private string $originalCwd;
 
     private string $workDir;
+
+    private bool $useRealLocalSourceInspector = false;
+
+    private ?InspectProjectRepositoryAction $overrideRepositoryInspector = null;
 
     protected function setUp(): void
     {
@@ -47,7 +62,7 @@ class PublishTest extends TestCase
         self::removeDirectory($this->workDir);
     }
 
-    public function testExistingDirectoryPrintsResolvedModulePath(): void
+    public function testExistingDirectoryPrintsProjectHeader(): void
     {
         $modulePath = $this->createValidModule();
         chdir($this->workDir);
@@ -62,21 +77,41 @@ class PublishTest extends TestCase
             ],
         ]));
 
-        $exitCode = $tester->execute(['module' => 'my_module']);
+        $exitCode = $tester->execute([
+            'module' => 'my_module',
+            '--dry-run' => true,
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]);
 
         self::assertSame(0, $exitCode);
+        self::assertStringContainsString('PROJECT PUBLISH', $tester->getDisplay());
+        self::assertStringContainsString('DRY RUN', $tester->getDisplay());
+        self::assertStringNotContainsString('not implemented yet', $tester->getDisplay());
+    }
+
+    public function testVerboseProjectHeaderIncludesModuleDetails(): void
+    {
+        $modulePath = $this->createValidModule();
+        chdir($this->workDir);
+
+        $tester = $this->commandTester(self::jsonResponse([
+            'list' => [[
+                'nid' => '123',
+                'title' => 'My Module',
+                'field_project_machine_name' => 'my_module',
+            ]],
+        ]));
+
+        self::assertSame(0, $tester->execute(
+            ['module' => 'my_module', '--dry-run' => true, '--release-version' => '1.0.0', '--branch' => '1.x'],
+            ['verbosity' => OutputInterface::VERBOSITY_VERBOSE],
+        ));
+        $display = $tester->getDisplay();
         $resolvedPath = realpath($modulePath);
-        self::assertSame(
-            "\nModule\n\n"
-            . "Module path: $resolvedPath\n"
-            . "Machine name: my_module\n"
-            . "Module info file: $resolvedPath/my_module.info.yml\n"
-            . "Module name: My Module\n"
-            . "Module type: module\n"
-            . "Core version requirement: ^11\n\n"
-            . "Drupal.org project exists: my_module\n",
-            $tester->getDisplay()
-        );
+        self::assertStringContainsString('Module path: ' . $resolvedPath, $display);
+        self::assertStringContainsString('Info file: ' . $resolvedPath . '/my_module.info.yml', $display);
+        self::assertStringContainsString('Module type: module', $display);
     }
 
     public function testMissingDrupalOrgProjectIsReported(): void
@@ -119,7 +154,9 @@ class PublishTest extends TestCase
             self::completeReviewResult(),
         );
 
-        self::assertSame(0, $tester->execute(['module' => 'my_module']));
+        self::assertSame(0, $tester->execute([
+            'module' => 'my_module', '--dry-run' => true, '--release-version' => '1.0.0', '--branch' => '1.x',
+        ]));
         self::assertSame(0, $command->runtimeCalls);
         self::assertSame(0, $command->inspectCalls);
         self::assertSame(0, $command->analyzeCalls);
@@ -171,6 +208,76 @@ class PublishTest extends TestCase
         self::assertSame(0, $command->pdfCalls);
     }
 
+    public function testInteractiveGitAuthenticationPollsAndOpensSettingsOnce(): void
+    {
+        $this->createValidModule();
+        chdir($this->workDir);
+        $repositoryInspector = $this->createMock(InspectProjectRepositoryAction::class);
+        $repositoryInspector->method('__invoke')->willReturn(new ProjectRepositoryResult('read', true));
+        $sourceInspector = $this->createMock(InspectProjectSourceAction::class);
+        $sourceInspector->method('__invoke')->willReturn(new ProjectSourceStatusResult(
+            'commit',
+            'tree',
+            false,
+            null,
+            false,
+            false,
+            null,
+            false,
+            1,
+        ));
+        $counter = $this->workDir . '/ssh-checks';
+        file_put_contents($counter, '0');
+        $ssh = $this->workDir . '/fake-ssh';
+        file_put_contents($ssh, "#!/bin/sh\ncount=\$(cat '" . $counter . "')\ncount=\$((count + 1))\nprintf '%s' \"\$count\" > '" . $counter . "'\nif [ \"\$count\" -lt 3 ]; then echo 'Permission denied (publickey).' >&2; else echo 'Welcome to GitLab, @tester!' >&2; fi\nexit 1\n");
+        chmod($ssh, 0700);
+        $opened = [];
+        $launcher = new BrowserLauncher(
+            new \mglaman\DrupalOrg\Browser\BrowserPlatformDetector('Linux', [], ''),
+            static fn(array $command): bool => true,
+            static function (array $command) use (&$opened): bool {
+                $opened[] = $command;
+
+                return true;
+            },
+        );
+        $delays = [];
+        $client = $this->clientForResponses(
+            self::jsonResponse([
+                'list' => [[
+                    'nid' => '123',
+                    'title' => 'My Module',
+                    'field_project_machine_name' => 'my_module',
+                ]],
+            ]),
+            self::jsonResponse(['list' => []]),
+        );
+        $command = $this->publishCommand(
+            $client,
+            repositoryInspector: $repositoryInspector,
+            sourceInspector: $sourceInspector,
+            gitAccessInspector: new InspectDrupalOrgGitAccessAction(sshBinary: $ssh, configuredIdentityFiles: []),
+            gitAccessBrowserLauncher: $launcher,
+            sleeper: static function (int $seconds) use (&$delays): void {
+                $delays[] = $seconds;
+            },
+        );
+        $tester = new CommandTester($command);
+        $tester->setInputs(['y', 'n']);
+
+        $exitCode = $tester->execute([
+            'module' => 'my_module',
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]);
+        self::assertSame(0, $exitCode);
+        self::assertCount(1, $opened);
+        self::assertSame([2, 3], $delays);
+        self::assertSame(3, (int) file_get_contents($counter));
+        self::assertStringContainsString('Checking Drupal.org Git access', $tester->getDisplay());
+        self::assertStringContainsString('Waiting for Drupal.org Git authentication...', $tester->getDisplay());
+    }
+
     public function testMetadataCanBeGeneratedAfterAcceptedReview(): void
     {
         $this->createDiscoverableModule();
@@ -181,17 +288,36 @@ class PublishTest extends TestCase
             self::runtime(),
             self::availableAiContext(),
             self::characterizedReviewResult(),
+            null,
+            null,
+            null,
+            null,
+            self::jsonResponse([
+                'list' => [[
+                    'nid' => '123',
+                    'title' => 'My Module',
+                    'field_project_machine_name' => 'my_module',
+                ]],
+            ]),
         );
-        $tester->setInputs(['y', 'y', 'y', 'cancel']);
+        $tester->setInputs(['y', 'y']);
 
-        self::assertSame(0, $tester->execute(['module' => 'my_module']));
+        self::assertSame(0, $tester->execute([
+            'module' => 'my_module',
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]));
         self::assertSame(1, $command->metadataCalls);
-        self::assertStringContainsString('Generate Drupal.org project metadata automatically?', $tester->getDisplay());
+        self::assertStringNotContainsString('Generate Drupal.org project metadata automatically?', $tester->getDisplay());
+        self::assertStringContainsString('Generating Drupal.org project metadata automatically.', $tester->getDisplay());
         self::assertStringContainsString('Drupal.org project metadata', $tester->getDisplay());
-        self::assertStringContainsString('Metadata AI: metadata-provider / metadata-model', $tester->getDisplay());
+        self::assertStringContainsString('Summary', $tester->getDisplay());
+        self::assertStringContainsString('This may use up to two additional AI requests. Module source is not sent again.', $tester->getDisplay());
+        self::assertStringNotContainsString('Selected source is locally filtered/redacted on a best-effort basis', $tester->getDisplay());
+        self::assertStringNotContainsString('Metadata AI:', $tester->getDisplay());
     }
 
-    public function testMetadataGenerationCanBeSkipped(): void
+    public function testMetadataGenerationDoesNotRunWhenReviewIsCancelled(): void
     {
         $this->createDiscoverableModule();
         chdir($this->workDir);
@@ -201,11 +327,27 @@ class PublishTest extends TestCase
             self::runtime(),
             self::availableAiContext(),
             self::characterizedReviewResult(),
+            null,
+            null,
+            null,
+            null,
+            self::jsonResponse([
+                'list' => [[
+                    'nid' => '123',
+                    'title' => 'My Module',
+                    'field_project_machine_name' => 'my_module',
+                ]],
+            ]),
         );
-        $tester->setInputs(['y', 'y', 'n', 'cancel']);
+        $tester->setInputs(['y', 'n']);
 
-        self::assertSame(0, $tester->execute(['module' => 'my_module']));
+        self::assertSame(0, $tester->execute([
+            'module' => 'my_module',
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]));
         self::assertSame(0, $command->metadataCalls);
+        self::assertStringNotContainsString('Generate Drupal.org project metadata automatically?', $tester->getDisplay());
         self::assertStringNotContainsString('Metadata AI:', $tester->getDisplay());
     }
 
@@ -223,11 +365,22 @@ class PublishTest extends TestCase
             null,
             null,
             new \RuntimeException('metadata failed'),
+            self::jsonResponse([
+                'list' => [[
+                    'nid' => '123',
+                    'title' => 'My Module',
+                    'field_project_machine_name' => 'my_module',
+                ]],
+            ]),
         );
-        $tester->setInputs(['y', 'y', 'y', 'cancel']);
+        $tester->setInputs(['y', 'y']);
 
-        self::assertSame(0, $tester->execute(['module' => 'my_module']));
-        self::assertSame(1, $command->metadataCalls);
+        self::assertSame(0, $tester->execute([
+            'module' => 'my_module',
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]));
+        self::assertSame(2, $command->metadataCalls);
         self::assertStringContainsString(
             'Could not generate Drupal.org project metadata automatically.',
             $tester->getDisplay(),
@@ -318,32 +471,9 @@ class PublishTest extends TestCase
         ]);
 
         self::assertSame(0, $exitCode);
-        $resolvedPath = realpath($modulePath);
-        self::assertSame(
-            "Dry run: no changes will be made.\n\n"
-            . "Module path: $resolvedPath\n"
-            . "Machine name: my_module\n"
-            . "Module info file: $resolvedPath/my_module.info.yml\n"
-            . "Module name: My Module\n"
-            . "Module type: module\n"
-            . "Core version requirement: ^11\n"
-            . "Drupal.org project exists: no\n\n"
-            . "Planned actions:\n"
-            . "  1. Offer an optional AI-assisted contribution review and local PDF report.\n"
-            . "  2. Optionally generate Drupal.org project metadata from the AI module characterization.\n"
-            . "  3. Open the Drupal.org project creation page for manual project creation.\n"
-            . "  4. Verify that the Drupal.org project exists.\n"
-            . "  5. Wait for the Drupal.org Git repository to become available.\n"
-            . "  6. Prepare an isolated temporary workspace.\n"
-            . "  7. Copy the module into the temporary workspace.\n"
-            . "  8. Initialize the publication Git repository.\n"
-            . "  9. Create the initial commit.\n"
-            . "  10. Configure the Drupal.org Git remote.\n"
-            . "  11. Push the initial branch.\n\n"
-            . "Publication execution is not implemented yet.\n"
-            . "Dry run complete. No changes were made.\n",
-            $tester->getDisplay()
-        );
+        self::assertStringContainsString('DRY RUN', $tester->getDisplay());
+        self::assertStringContainsString('Project creation is required first.', $tester->getDisplay());
+        self::assertStringContainsString('No changes were made.', $tester->getDisplay());
 
         self::assertCount(1, $this->history);
         self::assertSame('GET', $this->sentRequest()->getMethod());
@@ -371,12 +501,14 @@ class PublishTest extends TestCase
         $exitCode = $tester->execute([
             'module' => 'my_module',
             '--dry-run' => true,
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
         ]);
 
         self::assertSame(0, $exitCode);
-        self::assertStringContainsString('Drupal.org project exists: yes', $tester->getDisplay());
+        self::assertStringContainsString('Drupal.org: PROJECT EXISTS', $tester->getDisplay());
         self::assertStringContainsString(
-            'Use the existing Drupal.org project "my_module".',
+            'Composer package',
             $tester->getDisplay()
         );
         self::assertStringNotContainsString(
@@ -384,9 +516,147 @@ class PublishTest extends TestCase
             $tester->getDisplay()
         );
         self::assertStringContainsString(
-            'Publication execution is not implemented yet.',
+            'No changes were made.',
             $tester->getDisplay()
         );
+    }
+
+    public function testDryRunDoesNotRetryNetworkRepositoryFailures(): void
+    {
+        $this->createValidModule();
+        chdir($this->workDir);
+        $inspector = $this->createMock(InspectProjectRepositoryAction::class);
+        $inspector->expects(self::once())
+            ->method('__invoke')
+            ->with('my_module')
+            ->willReturn(new ProjectRepositoryResult('read', false, failure: 'network_failure'));
+        $tester = $this->commandTesterWithInspector(
+            $inspector,
+            self::jsonResponse(['list' => [[
+                'nid' => '123',
+                'title' => 'My Module',
+                'field_project_machine_name' => 'my_module',
+            ]]]),
+        );
+
+        self::assertSame(1, $tester->execute([
+            'module' => 'my_module',
+            '--dry-run' => true,
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]));
+        self::assertStringContainsString('network_failure', $tester->getDisplay());
+    }
+
+    public function testLocalUnbornHeadStopsBeforeDrupalOrgAndAiWorkflow(): void
+    {
+        $this->createValidModule();
+        $process = new Process(['git', 'init', $this->workDir]);
+        $process->mustRun();
+        chdir($this->workDir);
+        $this->useRealLocalSourceInspector = true;
+        [$tester, $command] = $this->commandTesterWithReview(
+            self::jsonResponse(['list' => []]),
+            self::runtime(),
+            self::availableAiContext(),
+            self::completeReviewResult(),
+        );
+
+        self::assertSame(1, $tester->execute(['module' => 'my_module'], ['interactive' => false]));
+        self::assertSame(0, $command->runtimeCalls);
+        self::assertSame(0, $command->inspectCalls);
+        self::assertSame(0, $command->analyzeCalls);
+        self::assertSame(0, $command->metadataCalls);
+        self::assertSame(0, $command->browserCalls);
+        self::assertCount(0, $this->history);
+        self::assertStringContainsString('Module source requires an initial Git commit', $tester->getDisplay());
+    }
+
+    public function testDryRunDescribesBootstrapWithoutMutatingOrCallingDrupalOrg(): void
+    {
+        $modulePath = $this->createValidModule();
+        chdir($this->workDir);
+        $this->useRealLocalSourceInspector = true;
+        [$tester, $command] = $this->commandTesterWithReview(
+            self::jsonResponse(['list' => []]),
+            self::runtime(),
+            self::availableAiContext(),
+            self::completeReviewResult(),
+        );
+
+        self::assertSame(0, $tester->execute(['module' => 'my_module', '--dry-run' => true], ['interactive' => false]));
+        self::assertStringContainsString('Local Git repository', $tester->getDisplay());
+        self::assertStringContainsString('Initial module commit', $tester->getDisplay());
+        self::assertStringContainsString('No changes were made.', $tester->getDisplay());
+        self::assertFileDoesNotExist($modulePath . '/.git');
+        self::assertSame(0, $command->runtimeCalls);
+        self::assertCount(0, $this->history);
+    }
+
+    public function testDirtyCommittedModuleStopsBeforeDrupalOrgAndAiWorkflow(): void
+    {
+        $modulePath = $this->createValidModule();
+        $this->runGit(['init', $this->workDir], $this->workDir);
+        $this->runGit(['config', 'user.name', 'Test User'], $this->workDir);
+        $this->runGit(['config', 'user.email', 'test@example.test'], $this->workDir);
+        $this->runGit(['add', '--', 'web/modules/custom/my_module'], $this->workDir);
+        $this->runGit(['commit', '-m', 'Initial module'], $this->workDir);
+        file_put_contents($modulePath . '/my_module.info.yml', "name: Changed\ntype: module\ncore_version_requirement: ^11\n");
+        chdir($this->workDir);
+        $this->useRealLocalSourceInspector = true;
+        [$tester, $command] = $this->commandTesterWithReview(
+            self::jsonResponse(['list' => []]),
+            self::runtime(),
+            self::availableAiContext(),
+            self::completeReviewResult(),
+        );
+
+        self::assertSame(1, $tester->execute(['module' => 'my_module'], ['interactive' => false]));
+        self::assertSame(0, $command->runtimeCalls);
+        self::assertSame(0, $command->inspectCalls);
+        self::assertSame(0, $command->analyzeCalls);
+        self::assertSame(0, $command->metadataCalls);
+        self::assertSame(0, $command->browserCalls);
+        self::assertCount(0, $this->history);
+        self::assertStringContainsString('Module source contains uncommitted changes', $tester->getDisplay());
+    }
+
+    public function testInteractiveBootstrapCommitsThenContinuesWorkflow(): void
+    {
+        $modulePath = $this->createValidModule();
+        chdir($this->workDir);
+        $this->useRealLocalSourceInspector = true;
+        $this->overrideRepositoryInspector = $this->createMock(InspectProjectRepositoryAction::class);
+        $this->overrideRepositoryInspector->method('__invoke')->willReturn(
+            new ProjectRepositoryResult('read', false, failure: 'network_failure'),
+        );
+        [$tester] = $this->commandTesterWithReview(
+            self::jsonResponse([
+                'list' => [[
+                    'nid' => '123',
+                    'title' => 'My Module',
+                    'field_project_machine_name' => 'my_module',
+                ]],
+            ]),
+            self::runtime(),
+            self::availableAiContext(),
+            self::completeReviewResult(),
+        );
+        $tester->setInputs(['y', 'Test User', 'test@example.test']);
+
+        self::assertSame(1, $tester->execute([
+            'module' => 'my_module',
+            '--release-version' => '1.0.0',
+            '--branch' => '1.x',
+        ]));
+        self::assertFileExists($modulePath . '/.git');
+        self::assertStringContainsString('Initial my_module implementation', $this->runGit(
+            ['log', '-1', '--pretty=%s'],
+            $modulePath,
+        ));
+        self::assertStringContainsString('Could not inspect Drupal.org repository', $tester->getDisplay());
+        self::assertStringNotContainsString('ambiguous argument', $tester->getDisplay());
+        self::assertFileDoesNotExist($modulePath . '/unrelated.txt');
     }
 
     public function testInvalidYamlFails(): void
@@ -434,6 +704,16 @@ class PublishTest extends TestCase
         return $modulePath;
     }
 
+    /** @param list<string> $args */
+    private function runGit(array $args, string $cwd): string
+    {
+        $process = new Process(array_merge(['git'], $args), $cwd);
+        $process->setTimeout(30);
+        $process->mustRun();
+
+        return trim($process->getOutput());
+    }
+
     private function commandTester(Response ...$responses): CommandTester
     {
         $this->history = [];
@@ -443,6 +723,15 @@ class PublishTest extends TestCase
         $command = $this->publishCommand($client);
 
         return new CommandTester($command);
+    }
+
+    private function commandTesterWithInspector(InspectProjectRepositoryAction $inspector, Response ...$responses): CommandTester
+    {
+        $this->history = [];
+        $stack = HandlerStack::create(new MockHandler($responses));
+        $stack->push(Middleware::history($this->history));
+        $client = new Client(false, $stack);
+        return new CommandTester($this->publishCommand($client, repositoryInspector: $inspector));
     }
 
     /**
@@ -488,7 +777,7 @@ class PublishTest extends TestCase
             /** @var array<string, mixed>|null */
             public ?array $analyzeRuntime = null;
             /** @var array<string, mixed>|null */
-            public ?array $analyzePreparedSource = null;
+            public PreparedModuleSource|array|null $analyzePreparedSource = null;
         };
 
         $workflow = new ModuleReviewWorkflow(
@@ -505,7 +794,7 @@ class PublishTest extends TestCase
 
                 return $aiContext;
             },
-            static function (string $modulePath) use ($client): array {
+            static function (string $modulePath) use ($client): array|PreparedModuleSource {
                 return (new ModuleReviewAnalyzerFactory($client))
                     ->create()
                     ->prepareSource($modulePath);
@@ -516,7 +805,7 @@ class PublishTest extends TestCase
                 array $runtime,
                 ?callable $progress = null,
                 ?string $humanName = null,
-                ?array $preparedSource = null,
+                PreparedModuleSource|array|null $preparedSource = null,
             ) use (
                 $state,
                 $analysisResult,
@@ -577,6 +866,22 @@ class PublishTest extends TestCase
                         'description' => 'Generated description.',
                         'features' => ['Generated feature'],
                         'integrations' => [],
+                        'categories' => ['Site structure'],
+                        'ecosystem' => [],
+                        'supporting_organizations' => [],
+                        'issues' => [
+                            'components' => ['Code', 'Documentation'],
+                            'submission_guidelines' => '',
+                            'summary_template' => '',
+                            'enable_tracker' => true,
+                        ],
+                        'resources' => [
+                            'homepage' => '',
+                            'changelog' => '',
+                            'demo' => '',
+                            'documentation' => [],
+                            'screenshots' => [],
+                        ],
                     ],
                     'tokenUsage' => ['input' => null, 'output' => null, 'total' => null],
                 ];
@@ -602,20 +907,54 @@ class PublishTest extends TestCase
         ?ModuleReviewWorkflow $reviewWorkflow = null,
         ?GenerateProjectMetadataAction $metadataAction = null,
         ?DrupalOrgProjectCreationHandoff $projectCreationHandoff = null,
+        ?InspectLocalProjectSourceAction $localSourceInspector = null,
+        ?InspectProjectRepositoryAction $repositoryInspector = null,
+        ?InspectProjectSourceAction $sourceInspector = null,
+        ?InspectDrupalOrgGitAccessAction $gitAccessInspector = null,
+        ?BrowserLauncher $gitAccessBrowserLauncher = null,
+        ?\Closure $sleeper = null,
     ): Publish {
+        $localSourceInspector = $this->useRealLocalSourceInspector
+            ? new InspectLocalProjectSourceAction()
+            : $this->localSourceInspector();
+        $repositoryInspector ??= $this->overrideRepositoryInspector;
         return new class(
             $client,
             $reviewWorkflow,
             $metadataAction,
             $projectCreationHandoff,
+            $localSourceInspector,
+            $repositoryInspector,
+            $sourceInspector,
+            $gitAccessInspector,
+            $gitAccessBrowserLauncher,
+            $sleeper,
         ) extends Publish {
             public function __construct(
                 private readonly Client $testClient,
                 ?ModuleReviewWorkflow $reviewWorkflow,
                 ?GenerateProjectMetadataAction $metadataAction,
                 ?DrupalOrgProjectCreationHandoff $projectCreationHandoff,
+                ?InspectLocalProjectSourceAction $localSourceInspector,
+                ?InspectProjectRepositoryAction $repositoryInspector,
+                ?InspectProjectSourceAction $sourceInspector,
+                ?InspectDrupalOrgGitAccessAction $gitAccessInspector,
+                ?BrowserLauncher $gitAccessBrowserLauncher,
+                ?\Closure $sleeper,
             ) {
-                parent::__construct($reviewWorkflow, $metadataAction, $projectCreationHandoff);
+                parent::__construct(
+                    $reviewWorkflow,
+                    $metadataAction,
+                    $projectCreationHandoff,
+                    localSourceInspector: $localSourceInspector,
+                    repositoryInspector: $repositoryInspector ?? new InspectProjectRepositoryAction(
+                        new ProjectRepositoryUrls('/definitely/not/a/repository', '/definitely/not/a/repository'),
+                    ),
+                    sourceInspector: $sourceInspector,
+                    sleeper: $sleeper,
+                    gitAccessInspector: $gitAccessInspector,
+                    gitAccessBrowserLauncher: $gitAccessBrowserLauncher,
+                );
             }
 
             protected function initialize(InputInterface $input, OutputInterface $output): void
@@ -624,6 +963,20 @@ class PublishTest extends TestCase
                 $this->client = $this->testClient;
             }
         };
+    }
+
+    private function localSourceInspector(): InspectLocalProjectSourceAction
+    {
+        $inspector = $this->createMock(InspectLocalProjectSourceAction::class);
+        $inspector->method('__invoke')->willReturn(new ProjectLocalSourceResult('/tmp', '', 'commit', 'tree'));
+        return $inspector;
+    }
+
+    private function clientForResponses(Response ...$responses): Client
+    {
+        $stack = HandlerStack::create(new MockHandler($responses));
+
+        return new Client(false, $stack);
     }
 
     /**

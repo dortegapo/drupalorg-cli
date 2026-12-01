@@ -7,12 +7,18 @@ use mglaman\DrupalOrg\Entity\IssueNode;
 use mglaman\DrupalOrg\Entity\Release;
 use mglaman\DrupalOrg\Result\Issue\IssueForkResult;
 use mglaman\DrupalOrg\Result\Issue\IssueResult;
+use mglaman\DrupalOrg\Result\Issue\WorkItemCommentResult;
+use mglaman\DrupalOrg\Result\Issue\IssueTemplateResult;
+use mglaman\DrupalOrg\Result\Issue\WorkItemCreatedResult;
+use mglaman\DrupalOrg\Result\Issue\WorkItemLinkResult;
 use mglaman\DrupalOrg\Result\Maintainer\MaintainerIssuesResult;
 use mglaman\DrupalOrg\Result\MergeRequest\MergeRequestItem;
 use mglaman\DrupalOrg\Result\MergeRequest\MergeRequestListResult;
+use mglaman\DrupalOrg\Result\Project\ProjectContainsResult;
 use mglaman\DrupalOrg\Result\Project\ProjectIssuesResult;
 use mglaman\DrupalOrg\Result\Project\ProjectMetadataResult;
 use mglaman\DrupalOrg\Result\Project\ProjectReleasesResult;
+use mglaman\DrupalOrg\Result\Project\ProjectPublishStateResult;
 use mglaman\DrupalOrg\Result\ResultInterface;
 use mglaman\DrupalOrg\Result\Skill\SkillItem;
 use mglaman\DrupalOrg\Result\Skill\SkillListResult;
@@ -201,6 +207,14 @@ class LlmFormatterTest extends TestCase
         self::assertStringEndsWith('</project_metadata>', $output);
     }
 
+    public function testProjectPublishStateResult(): void
+    {
+        $output = (new LlmFormatter())->format(new ProjectPublishStateResult(true));
+
+        self::assertStringContainsString('<project_publish_state>', $output);
+        self::assertStringContainsString('repository_reachable', $output);
+    }
+
     public function testMaintainerIssuesResult(): void
     {
         $result = new MaintainerIssuesResult(
@@ -242,6 +256,34 @@ class LlmFormatterTest extends TestCase
         self::assertStringContainsString('<version>10.3.8</version>', $output);
         self::assertStringContainsString('<date>', $output);
         self::assertStringContainsString('<description>Security fixes</description>', $output);
+    }
+
+    public function testProjectContainsResult(): void
+    {
+        $result = new ProjectContainsResult(
+            projectName: 'tool',
+            sha: 'd6ef1a7c0ffee',
+            title: 'Fix <tool> discovery & cache',
+            committedDate: '2025-03-14T09:26:53.000+00:00',
+            webUrl: 'https://git.drupalcode.org/project/tool/-/commit/d6ef1a7c0ffee',
+            branches: ['1.x'],
+            tags: ['1.0.0-beta12', '1.0.0'],
+        );
+
+        $output = (new LlmFormatter())->format($result);
+
+        self::assertStringStartsWith('<drupal_context>', $output);
+        self::assertStringContainsString('<project>tool</project>', $output);
+        self::assertStringContainsString('<sha>d6ef1a7c0ffee</sha>', $output);
+        self::assertStringContainsString('<title>Fix &lt;tool&gt; discovery &amp; cache</title>', $output);
+        self::assertStringContainsString('<committed_date>2025-03-14T09:26:53.000+00:00</committed_date>', $output);
+        self::assertStringContainsString('<url>https://git.drupalcode.org/project/tool/-/commit/d6ef1a7c0ffee</url>', $output);
+        self::assertStringContainsString("<branches>\n    <branch>1.x</branch>\n  </branches>", $output);
+        self::assertStringContainsString(
+            "<tags order=\"oldest_first\">\n    <tag>1.0.0-beta12</tag>\n    <tag>1.0.0</tag>\n  </tags>",
+            $output
+        );
+        self::assertStringEndsWith('</drupal_context>', $output);
     }
 
     public function testSkillListResult(): void
@@ -343,6 +385,73 @@ class LlmFormatterTest extends TestCase
         self::assertStringNotContainsString('<b>', $output);
     }
 
+    public function testMergeRequestResult(): void
+    {
+        $output = (new LlmFormatter())->format(MergeRequestResultFixture::make());
+
+        self::assertStringContainsString('<drupal_context>', $output);
+        self::assertStringContainsString('<iid>219</iid>', $output);
+        self::assertStringContainsString('<title>Issue #3625000: Fix &lt;b&gt;the&lt;/b&gt; widget</title>', $output);
+        self::assertStringContainsString('<author>contributor</author>', $output);
+        self::assertStringContainsString('<state>opened</state>', $output);
+        self::assertStringContainsString('<draft>yes</draft>', $output);
+        self::assertStringContainsString('<source_branch>3625000-fix-widget</source_branch>', $output);
+        self::assertStringContainsString('<target_branch>1.x</target_branch>', $output);
+        self::assertStringContainsString('<head_sha>abc123</head_sha>', $output);
+        self::assertStringContainsString('<detailed_merge_status>draft_status</detailed_merge_status>', $output);
+        self::assertStringContainsString('<has_conflicts>no</has_conflicts>', $output);
+        self::assertStringContainsString('<blocking_discussions_resolved>no</blocking_discussions_resolved>', $output);
+        self::assertStringContainsString("<head_pipeline>\n    <status>success</status>\n    <url>https://git.drupalcode.org/project/tool/-/pipelines/99</url>", $output);
+        self::assertStringContainsString('<iid>3625000</iid>', $output);
+        self::assertStringContainsString('<label>state::needsReview</label>', $output);
+        self::assertStringContainsString('<url>https://git.drupalcode.org/project/tool/-/work_items/3625000</url>', $output);
+        self::assertStringNotContainsString('<comments>', $output);
+        self::assertStringNotContainsString('<target_note_id>', $output);
+    }
+
+    public function testMergeRequestResultWithoutClosingIssuesHasEmptyElement(): void
+    {
+        $output = (new LlmFormatter())->format(MergeRequestResultFixture::make(closesIssues: []));
+
+        self::assertStringContainsString("<closes_issues>\n  </closes_issues>", $output);
+    }
+
+    public function testMergeRequestResultMarksTheLinkedNote(): void
+    {
+        $output = (new LlmFormatter())->format(MergeRequestResultFixture::make(withComments: true, targetNoteId: 3625786));
+
+        self::assertStringContainsString('<target_note_id>3625786</target_note_id>', $output);
+        self::assertStringContainsString("<comment>\n      <id>100</id>", $output);
+        self::assertStringContainsString("<comment target=\"true\">\n      <id>3625786</id>", $output);
+        self::assertSame(1, substr_count($output, 'target="true"'));
+        self::assertStringContainsString('<path>src/Widget.php</path>', $output);
+        self::assertStringContainsString('<line>42</line>', $output);
+        self::assertStringContainsString('<body><![CDATA[This needs a <null> check.]]></body>', $output);
+    }
+
+    public function testMergeRequestResultWithUncheckedConflicts(): void
+    {
+        $output = (new LlmFormatter())->format(MergeRequestResultFixture::make(hasConflicts: null));
+
+        self::assertStringContainsString('<has_conflicts>unknown</has_conflicts>', $output);
+    }
+
+    public function testMergeRequestResultFlagsAMissingLinkedNote(): void
+    {
+        $output = (new LlmFormatter())->format(MergeRequestResultFixture::make(withComments: true, targetNoteId: 999));
+
+        self::assertStringContainsString('<target_note_id missing="true">999</target_note_id>', $output);
+        self::assertStringNotContainsString('target="true"', $output);
+    }
+
+    public function testMergeRequestResultReportsUnavailableComments(): void
+    {
+        $output = (new LlmFormatter())->format(MergeRequestResultFixture::make(targetNoteId: 3625786, commentsError: 'Needs a <token>.'));
+
+        self::assertStringContainsString('<target_note_id>3625786</target_note_id>', $output);
+        self::assertStringContainsString('<comments_error>Needs a &lt;token&gt;.</comments_error>', $output);
+    }
+
     public function testXmlEscapingInTitle(): void
     {
         $result = new IssueResult(
@@ -411,5 +520,76 @@ class LlmFormatterTest extends TestCase
         $output = $formatter->format(new GitLabIssueResult(self::makeGitLabIssue()));
 
         self::assertStringNotContainsString('<comments>', $output);
+    }
+
+    public function testWorkItemCreatedResult(): void
+    {
+        $formatter = new LlmFormatter();
+        $output = $formatter->format(new WorkItemCreatedResult('project/tool', 'Fix <b>', 'Body & more', ['category::bug'], 3590001));
+
+        self::assertStringContainsString('<dry_run>no</dry_run>', $output);
+        self::assertStringContainsString('<ref>project/tool#3590001</ref>', $output);
+        self::assertStringContainsString('<url>https://git.drupalcode.org/project/tool/-/work_items/3590001</url>', $output);
+        self::assertStringContainsString('<title>Fix &lt;b&gt;</title>', $output);
+        self::assertStringContainsString('<description>Body &amp; more</description>', $output);
+    }
+
+    public function testWorkItemCreatedDryRunWithDuplicatesAndTemplate(): void
+    {
+        $formatter = new LlmFormatter();
+        $output = $formatter->format(new WorkItemCreatedResult(
+            'project/tool',
+            'Title',
+            '',
+            [],
+            confidential: true,
+            usesDefaultTemplate: true,
+            possibleDuplicates: [GitLabIssue::fromStdClass((object) ['iid' => 7, 'title' => 'A & B', 'web_url' => 'https://example.com/7'])],
+        ));
+
+        self::assertStringContainsString('<confidential>yes</confidential>', $output);
+        self::assertStringContainsString('<issue iid="7" url="https://example.com/7">A &amp; B</issue>', $output);
+        self::assertStringContainsString('<template_notice>No description given', $output);
+    }
+
+    public function testIssueTemplateResult(): void
+    {
+        $formatter = new LlmFormatter();
+        $output = $formatter->format(new IssueTemplateResult('project/tool', 'Default', '<!-- note -->', ['Bug', 'Default']));
+
+        self::assertStringContainsString('<template_name>Default</template_name>', $output);
+        self::assertStringContainsString('<available_templates>Bug, Default</available_templates>', $output);
+        self::assertStringContainsString('<template>&lt;!-- note --&gt;</template>', $output);
+    }
+
+    public function testWorkItemCommentResult(): void
+    {
+        $formatter = new LlmFormatter();
+        $output = $formatter->format(new WorkItemCommentResult('project/tool', 3583107, 3625786));
+
+        self::assertStringContainsString('<issue_iid>3583107</issue_iid>', $output);
+        self::assertStringContainsString('<note_id>3625786</note_id>', $output);
+        self::assertStringContainsString(
+            '<url>https://git.drupalcode.org/project/tool/-/work_items/3583107#note_3625786</url>',
+            $output,
+        );
+    }
+
+    public function testWorkItemLinkResult(): void
+    {
+        $formatter = new LlmFormatter();
+        $output = $formatter->format(new WorkItemLinkResult('project/mcp_server_tool_bridge', 3618722, 'is_blocked_by', 'project/mcp_server', 3585914));
+
+        self::assertStringContainsString('<link_type>is_blocked_by</link_type>', $output);
+        self::assertStringContainsString("<source>\n    <project_path>project/mcp_server_tool_bridge</project_path>\n    <issue_iid>3618722</issue_iid>", $output);
+        self::assertStringContainsString('<url>https://git.drupalcode.org/project/mcp_server/-/work_items/3585914</url>', $output);
+        self::assertStringContainsString('<already_linked>no</already_linked>', $output);
+    }
+
+    public function testWorkItemLinkResultAlreadyLinked(): void
+    {
+        $output = (new LlmFormatter())->format(new WorkItemLinkResult('project/tool', 3583118, 'relates_to', 'project/tool', 3582968, alreadyLinked: true));
+
+        self::assertStringContainsString('<already_linked>yes</already_linked>', $output);
     }
 }

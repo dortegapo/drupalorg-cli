@@ -12,7 +12,6 @@ use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use mglaman\DrupalOrg\Client;
 use mglaman\DrupalOrg\Project\DrupalAiBridge;
-use mglaman\DrupalOrg\Project\DrupalCoreVersionInspector;
 use mglaman\DrupalOrg\Project\DrupalOrgProjectSearch;
 use mglaman\DrupalOrg\Project\DrupalOrgProjectCompatibilityResolver;
 use mglaman\DrupalOrg\Project\ModuleContributionAssessmentResolver;
@@ -99,6 +98,7 @@ class ModuleReviewAnalyzerTest extends TestCase
                 $events[] = [$event, $context];
             },
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
         self::assertSame(
@@ -213,7 +213,7 @@ class ModuleReviewAnalyzerTest extends TestCase
         file_put_contents($this->modulePath . '/module.php', '<?php\n');
         $analyzer = $this->analyzer([], [self::aiFailure('provider_failure')]);
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('review_ai', $result);
         self::assertSame([], $result['searches']);
@@ -237,6 +237,8 @@ class ModuleReviewAnalyzerTest extends TestCase
         $review['secondary_search_terms'] = [
             ['term' => 'toolbar', 'reason' => 'Toolbar integration.'],
         ];
+        $captureDir = $this->workDir . '/captures';
+        mkdir($captureDir);
         $analyzer = $this->analyzer([
             self::searchResponse([self::project('original_palette', 'Original Palette', 'Palette navigation.')]),
             self::searchResponse([]),
@@ -258,6 +260,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             null,
             'Original Palette',
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
         self::assertSame(
@@ -271,7 +274,7 @@ class ModuleReviewAnalyzerTest extends TestCase
         self::assertSame('original_palette', $result['candidates'][0]['machineName']);
     }
 
-    public function testAddsCoreCompatibilityAfterSemanticComparisonWithoutChangingItsVerdict(): void
+    public function testFiltersIncompatibleCandidatesBeforeSemanticComparison(): void
     {
         file_put_contents($this->modulePath . '/module.php', '<?php\n');
         $analyzer = $this->analyzer([
@@ -287,9 +290,6 @@ class ModuleReviewAnalyzerTest extends TestCase
             ]),
         ], [
             self::aiSuccess(self::reviewResult()),
-            self::aiSuccess(self::comparisonResult([
-                self::comparisonCandidate('profile_project', 'likely_duplicate', ['profiles']),
-            ], 'likely_duplicate')),
         ], null, true);
 
         $events = [];
@@ -300,14 +300,16 @@ class ModuleReviewAnalyzerTest extends TestCase
             static function (string $event, array $context) use (&$events): void {
                 $events[] = [$event, $context];
             },
+            null,
+            null,
+            '^11',
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
-        self::assertSame('11.4.8', $result['core']['runtimeVersion']);
-        self::assertSame(11, $result['core']['targetMajor']);
-        self::assertSame('outdated', $result['candidateCompatibility']['profile_project']['status']);
-        self::assertSame('likely_duplicate', $result['comparison']['verdict']);
-        self::assertSame('not_candidate_yet', $result['assessment']['status']);
+        self::assertSame([], $result['candidates']);
+        self::assertSame('no_clear_duplicate', $result['comparison']['verdict']);
+        self::assertStringContainsString('compatible with the module', $result['comparison']['summary']);
         self::assertCount(5, $this->history);
         self::assertSame(
             [
@@ -321,14 +323,10 @@ class ModuleReviewAnalyzerTest extends TestCase
                 'project_search_progress',
                 'project_search_completed',
                 'candidate_ranking_completed',
-                'comparison_ai_started',
-                'comparison_ai_completed',
-                'assessment_completed',
-                'core_version_started',
-                'core_version_completed',
                 'compatibility_started',
                 'compatibility_progress',
                 'compatibility_completed',
+                'assessment_completed',
                 'analysis_completed',
             ],
             array_values(array_filter(
@@ -336,6 +334,62 @@ class ModuleReviewAnalyzerTest extends TestCase
                 static fn (string $event): bool => !str_ends_with($event, '_tick'),
             )),
         );
+    }
+
+    public function testSendsCompatibleAndUnknownCandidatesToComparison(): void
+    {
+        file_put_contents($this->modulePath . '/module.php', '<?php\n');
+        $captureDir = $this->workDir . '/captures';
+        mkdir($captureDir);
+        $analyzer = $this->analyzer([
+            self::searchResponse([
+                self::project('compatible_project', 'Compatible', 'Profile management.'),
+                self::project('unknown_project', 'Unknown', 'Profile management.'),
+                self::project('incompatible_project', 'Incompatible', 'Profile management.'),
+            ]),
+            self::searchResponse([]),
+            self::searchResponse([]),
+            self::searchResponse([]),
+            self::compatibilityResponse([
+                self::package('1.0.0', '^11'),
+            ]),
+            self::compatibilityResponse([
+                ['version' => '1.0.0'],
+            ]),
+            self::compatibilityResponse([
+                self::package('1.0.0', '^10'),
+            ]),
+        ], [
+            self::aiSuccess(self::reviewResult()),
+            self::aiSuccess(self::comparisonResult([
+                self::comparisonCandidate('compatible_project', 'likely_duplicate', ['profiles']),
+                self::comparisonCandidate('unknown_project', 'possible_overlap', ['profiles']),
+            ], 'likely_duplicate')),
+        ], $captureDir, true);
+
+        $result = $analyzer->analyze(
+            $this->modulePath,
+            'example_module',
+            $this->runtime,
+            null,
+            null,
+            null,
+            '^11',
+        )->toArray();
+
+        self::assertSame(
+            ['compatible_project', 'unknown_project'],
+            array_column($result['candidates'], 'machineName'),
+        );
+        self::assertSame(1, $result['discovery']['candidatesExcludedByCore']);
+        self::assertSame(1, $result['discovery']['candidatesWithUnknownCoreCompatibility']);
+        self::assertSame('likely_duplicate', $result['comparison']['verdict']);
+        self::assertSame('2', trim((string) file_get_contents($this->workDir . '/ai-count.txt')));
+        $comparisonPayload = self::capturedPayload($captureDir . '/call-1.php');
+        self::assertIsString($comparisonPayload['user_prompt'] ?? null);
+        self::assertStringContainsString('compatible_project', $comparisonPayload['user_prompt']);
+        self::assertStringContainsString('unknown_project', $comparisonPayload['user_prompt']);
+        self::assertStringNotContainsString('incompatible_project', $comparisonPayload['user_prompt']);
     }
 
     public function testFunctionalSearchRecoversCandidateWhenHumanNameDoesNot(): void
@@ -372,6 +426,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             null,
             'Admin Quickjump POC',
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
         self::assertSame('original_palette', $result['candidates'][0]['machineName']);
@@ -402,6 +457,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             null,
             'Reservations',
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
         self::assertSame(['Reservations', 'records', 'reservation management'], array_column($result['searches'], 'term'));
@@ -434,6 +490,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             null,
             'Example Module',
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
         self::assertCount(10, $result['searches']);
@@ -465,7 +522,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             self::aiSuccess(self::comparisonResult([], 'no_clear_duplicate')),
         ]);
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertSame([
             'searches' => 3,
@@ -473,10 +530,13 @@ class ModuleReviewAnalyzerTest extends TestCase
             'uniqueCandidatesDiscovered' => 3,
             'multiQueryCandidates' => 1,
             'candidatesSentToComparison' => 3,
+            'candidatesRankedBeforeCoreFilter' => 3,
+            'candidatesExcludedByCore' => 0,
+            'candidatesWithUnknownCoreCompatibility' => 0,
         ], $result['discovery']);
     }
 
-    public function testKeepsMoreThanOneHundredDiscoveredCandidatesOutOfComparison(): void
+    public function testLimitsTheCandidatePoolSentToComparison(): void
     {
         file_put_contents($this->modulePath . '/module.php', '<?php\n');
         $review = self::reviewResult();
@@ -496,6 +556,11 @@ class ModuleReviewAnalyzerTest extends TestCase
             }
             $responses[] = self::searchResponse($projects);
         }
+        for ($candidate = 0; $candidate < 40; ++$candidate) {
+            $responses[] = self::compatibilityResponse([
+                self::package('1.0.0', $candidate < 20 ? '^10' : '^11'),
+            ]);
+        }
         $captureDir = $this->workDir . '/captures';
         mkdir($captureDir);
         $analyzer = $this->analyzer(
@@ -505,6 +570,7 @@ class ModuleReviewAnalyzerTest extends TestCase
                 self::aiSuccess(self::comparisonResult([], 'no_clear_duplicate')),
             ],
             $captureDir,
+            true,
         );
 
         $result = $analyzer->analyze(
@@ -513,19 +579,50 @@ class ModuleReviewAnalyzerTest extends TestCase
             $this->runtime,
             null,
             'Example Module',
+            null,
+            '^11',
         );
+        $result = $result->toArray();
 
         self::assertTrue($result['complete']);
         self::assertSame(200, $result['discovery']['rawResultOccurrences']);
         self::assertSame(200, $result['discovery']['uniqueCandidatesDiscovered']);
-        self::assertSame(100, $result['discovery']['candidatesSentToComparison']);
-        self::assertCount(100, $result['candidates']);
+        self::assertSame(40, $result['discovery']['candidatesRankedBeforeCoreFilter']);
+        self::assertSame(20, $result['discovery']['candidatesExcludedByCore']);
+        self::assertSame(20, $result['discovery']['candidatesSentToComparison']);
+        self::assertCount(20, $result['candidates']);
         $comparisonPayload = self::capturedPayload($captureDir . '/call-1.php');
         $userPrompt = $comparisonPayload['user_prompt'];
         self::assertIsString($userPrompt);
         $inputJson = trim((string) substr($userPrompt, strlen("INPUT DATA START\n"), -strlen("\nINPUT DATA END")));
         $input = json_decode($inputJson, true, 512, JSON_THROW_ON_ERROR);
-        self::assertCount(100, $input['candidates']);
+        self::assertCount(20, $input['candidates']);
+    }
+
+    public function testSkipsComparisonAiWhenNoCandidatesAreFound(): void
+    {
+        file_put_contents($this->modulePath . '/module.php', '<?php\n');
+        $captureDir = $this->workDir . '/captures';
+        mkdir($captureDir);
+        $analyzer = $this->analyzer(
+            [
+                self::searchResponse([]),
+                self::searchResponse([]),
+                self::searchResponse([]),
+                self::searchResponse([]),
+            ],
+            [self::aiSuccess(self::reviewResult())],
+            $captureDir,
+        );
+
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
+
+        self::assertTrue($result['complete']);
+        self::assertSame([], $result['candidates']);
+        self::assertSame('no_clear_duplicate', $result['comparison']['verdict']);
+        self::assertSame('candidate', $result['assessment']['status']);
+        self::assertFileExists($captureDir . '/call-0.php');
+        self::assertFileDoesNotExist($captureDir . '/call-1.php');
     }
 
     public function testContinuesToReviewAiWhenSourceExceedsTheHistoricalBuilderBudget(): void
@@ -533,7 +630,7 @@ class ModuleReviewAnalyzerTest extends TestCase
         file_put_contents($this->modulePath . '/module.php', str_repeat('a', 131073));
         $analyzer = $this->analyzer([], []);
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('review_ai', $result);
         self::assertSame([], $this->history);
@@ -574,6 +671,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             null,
             $preparedSource,
         );
+        $result = $result->toArray();
 
         self::assertIncompleteAt('review_ai', $result);
         self::assertSame('full', $result['source']['coverage']['mode']);
@@ -592,7 +690,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             [self::aiSuccess(self::reviewResult())],
         );
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('project_search', $result);
         self::assertCount(1, $result['searches']);
@@ -605,14 +703,19 @@ class ModuleReviewAnalyzerTest extends TestCase
     {
         file_put_contents($this->modulePath . '/module.php', '<?php\n');
         $analyzer = $this->analyzer(
-            [self::searchResponse([]), self::searchResponse([]), self::searchResponse([]), self::searchResponse([])],
+            [
+                self::searchResponse([self::project('profile_project', 'Profile project', 'Profile management.')]),
+                self::searchResponse([]),
+                self::searchResponse([]),
+                self::searchResponse([]),
+            ],
             [
                 self::aiSuccess(self::reviewResult()),
                 self::aiFailure('provider_failure'),
             ],
         );
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('comparison_ai', $result);
         self::assertNotNull($result['review']);
@@ -625,7 +728,7 @@ class ModuleReviewAnalyzerTest extends TestCase
         file_put_contents($this->modulePath . '/module.php', '<?php\n');
         $analyzer = $this->analyzer([], [self::aiSuccess(['unexpected' => 'result'])]);
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('review_validation', $result);
         self::assertSame([], $result['searches']);
@@ -635,14 +738,19 @@ class ModuleReviewAnalyzerTest extends TestCase
     {
         file_put_contents($this->modulePath . '/module.php', '<?php\n');
         $analyzer = $this->analyzer(
-            [self::searchResponse([]), self::searchResponse([]), self::searchResponse([]), self::searchResponse([])],
+            [
+                self::searchResponse([self::project('profile_project', 'Profile project', 'Profile management.')]),
+                self::searchResponse([]),
+                self::searchResponse([]),
+                self::searchResponse([]),
+            ],
             [
                 self::aiSuccess(self::reviewResult()),
                 self::aiSuccess(self::comparisonResult([], 'likely_duplicate')),
             ],
         );
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('comparison_validation', $result);
         self::assertNull($result['comparison']);
@@ -660,7 +768,7 @@ class ModuleReviewAnalyzerTest extends TestCase
             ],
         );
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertTrue($result['complete']);
         self::assertSame([], $result['candidates']);
@@ -673,7 +781,7 @@ class ModuleReviewAnalyzerTest extends TestCase
     {
         $analyzer = $this->analyzer([], []);
 
-        $result = $analyzer->analyze($this->workDir . '/missing', 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->workDir . '/missing', 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('collection', $result);
         self::assertSame([], $result['source']['skipped']);
@@ -684,7 +792,7 @@ class ModuleReviewAnalyzerTest extends TestCase
         file_put_contents($this->modulePath . '/logo.png', 'binary-looking content');
         $analyzer = $this->analyzer([], []);
 
-        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime);
+        $result = $analyzer->analyze($this->modulePath, 'example_module', $this->runtime)->toArray();
 
         self::assertIncompleteAt('source_empty', $result);
         self::assertNull($result['review']);
@@ -727,7 +835,6 @@ class ModuleReviewAnalyzerTest extends TestCase
             new ModuleReviewComparisonPromptBuilder(),
             new ModuleReviewComparisonResultValidator(),
             new ModuleContributionAssessmentResolver(),
-            $withCompatibility ? new DrupalCoreVersionInspector() : null,
             $withCompatibility ? new DrupalOrgProjectCompatibilityResolver($client) : null,
         );
     }
@@ -937,6 +1044,17 @@ PHP
     }
 
     /**
+     * @return array{version: string, require: array{'drupal/core': string}}
+     */
+    private static function package(string $version, string $constraint): array
+    {
+        return [
+            'version' => $version,
+            'require' => ['drupal/core' => $constraint],
+        ];
+    }
+
+    /**
      * @param array<string, mixed> $payload
      */
     private static function structuredOutput(array $payload): string
@@ -964,9 +1082,7 @@ PHP
         return $payload;
     }
 
-    /**
-     * @param array<string, mixed> $result
-     */
+    /** @param array<string, mixed> $result */
     private static function assertIncompleteAt(string $stage, array $result): void
     {
         self::assertFalse($result['complete']);

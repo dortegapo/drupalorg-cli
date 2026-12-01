@@ -78,20 +78,27 @@ final class ModuleReviewPdfReportWriterTest extends TestCase
         self::assertNull($analysis['assessment']);
     }
 
-    public function testNullTokenUsageIsRenderedAsUnavailable(): void
+    public function testTechnicalExecutionSectionsAreOmitted(): void
     {
         $reflection = new \ReflectionMethod(ModuleReviewPdfReportWriter::class, 'buildHtml');
         $reflection->setAccessible(true);
         $html = $reflection->invoke(
             new ModuleReviewPdfReportWriter(),
-            self::analysisWithNullTokenUsage(),
+            self::analysisWithTechnicalMetadata(),
             self::moduleInfo(),
         );
 
         self::assertIsString($html);
-        $aiSection = substr($html, (int) strpos($html, 'AI execution information'));
-        self::assertStringContainsString('Unavailable', $aiSection);
-        self::assertStringNotContainsString('<td>0</td>', $aiSection);
+        self::assertStringNotContainsString('AI execution information', $html);
+        self::assertStringNotContainsString('Methodology', $html);
+        self::assertStringNotContainsString('Assessment signals', $html);
+        self::assertStringNotContainsString('Deterministic code-quality checks', $html);
+        self::assertStringNotContainsString('<h2>Module</h2>', $html);
+        self::assertStringNotContainsString('Machine name', $html);
+        self::assertStringNotContainsString('Human-readable name', $html);
+        self::assertStringNotContainsString('Core version requirement', $html);
+        self::assertStringNotContainsString('Module purpose', $html);
+        self::assertStringNotContainsString('Evidence scope', $html);
     }
 
     public function testRendersReadableDiscoveryAndComparisonSections(): void
@@ -201,26 +208,14 @@ final class ModuleReviewPdfReportWriterTest extends TestCase
 
         $html = $this->renderHtml($analysis);
 
-        self::assertStringContainsString('Search strategy', $html);
-        self::assertStringContainsString('Module-name search', $html);
-        self::assertStringContainsString('Core capability terms', $html);
-        self::assertStringContainsString('Functional search queries', $html);
         self::assertStringContainsString('profile management', $html);
-        self::assertStringContainsString('Domain-specific terms', $html);
-        self::assertStringContainsString('These terms describe the reusable problem or capability implemented by the module', $html);
-        self::assertStringContainsString('They are searched with lower ranking weight', $html);
-        self::assertStringContainsString('Candidate discovery ranking', $html);
-        self::assertStringContainsString('Weighted Reciprocal Rank Fusion (RRF)', $html);
-        self::assertStringContainsString('not a duplicate probability', $html);
-        self::assertStringContainsString('12 unique candidate projects discovered.', $html);
-        self::assertStringContainsString('Top 10 shown below.', $html);
-        self::assertStringContainsString('All discovered candidates were available to the semantic comparison stage.', $html);
-        self::assertStringContainsString('<th>Rank</th><th>Project</th><th>Title</th><th>Matched queries</th>', $html);
-        self::assertStringContainsString('profile (core)', $html);
-        self::assertStringContainsString('customer (domain)', $html);
-        self::assertStringContainsString('Project 10', $html);
-        self::assertStringNotContainsString('Project 11', $html);
-        self::assertStringNotContainsString('<th>Overlap</th>', $html);
+        self::assertStringNotContainsString('Drupal.org discovery', $html);
+        self::assertStringNotContainsString('Candidate projects found:', $html);
+        self::assertStringNotContainsString('Projects compared:', $html);
+        self::assertStringNotContainsString('Search strategy', $html);
+        self::assertStringNotContainsString('Candidate discovery ranking', $html);
+        self::assertStringNotContainsString('Weighted Reciprocal Rank Fusion', $html);
+        self::assertStringNotContainsString('<th>Rank</th>', $html);
         self::assertStringContainsString('comparison-card', $html);
         self::assertStringContainsString('Likely Duplicate', $html);
         self::assertStringContainsString('Possible Overlap', $html);
@@ -238,14 +233,11 @@ final class ModuleReviewPdfReportWriterTest extends TestCase
         self::assertStringContainsString('Required changes before contribution', $html);
         self::assertStringContainsString('status-badge danger', $html);
         self::assertStringContainsString('Not Candidate Yet', $html);
-        self::assertStringContainsString('Strong negative signal', $html);
-        self::assertStringContainsString(
-            'The following validated review signals were combined deterministically to produce the advisory contribution assessment.',
-            $html
-        );
-        self::assertStringContainsString('Drupal coding standards: Not verified', $html);
-        self::assertStringContainsString('AI execution information', $html);
-        self::assertStringContainsString('Weighted Reciprocal Rank Fusion for candidate discovery ordering.', $html);
+        self::assertStringNotContainsString('Strong negative signal', $html);
+        self::assertStringNotContainsString('The following validated review signals were combined deterministically', $html);
+        self::assertStringNotContainsString('Drupal coding standards: Not verified', $html);
+        self::assertStringNotContainsString('AI execution information', $html);
+        self::assertStringNotContainsString('Methodology', $html);
         self::assertStringContainsString('font-size:11pt', $html);
         self::assertStringContainsString('font-size:10.5pt', $html);
         self::assertStringContainsString('font-size:9.5pt', $html);
@@ -276,77 +268,34 @@ final class ModuleReviewPdfReportWriterTest extends TestCase
         $html = $this->renderHtml($analysis);
 
         self::assertStringContainsString('Source coverage:</strong> Partial', $html);
-        self::assertStringContainsString('Eligible files:</strong> 20', $html);
-        self::assertStringContainsString('Files analyzed by AI #1:</strong> 8', $html);
-        self::assertStringContainsString('Selected budget:</strong> 128 KiB', $html);
+        self::assertStringContainsString('Files analyzed:</strong> 8 of 20', $html);
         self::assertStringContainsString('Files omitted due to source budget:</strong> 12', $html);
-        self::assertStringContainsString('Tests: 8', $html);
-        self::assertStringContainsString('Styles: 4', $html);
+        self::assertStringNotContainsString('Eligible files:', $html);
+        self::assertStringNotContainsString('Selected budget:', $html);
+        self::assertStringNotContainsString('Tests: 8', $html);
+        self::assertStringNotContainsString('Styles: 4', $html);
         self::assertStringContainsString(
-            'Omitted files may contain additional evidence.',
+            'omitted files may contain additional evidence.',
             $html,
         );
     }
 
-    public function testRendersDiscoveryPoolAndComparisonCountsSeparately(): void
+    public function testDoesNotRenderPerCandidateCoreCompatibility(): void
     {
         $analysis = self::completeAnalysis();
-        $analysis['discovery'] = [
-            'searches' => 10,
-            'rawResultOccurrences' => 200,
-            'uniqueCandidatesDiscovered' => 150,
-            'multiQueryCandidates' => 23,
-            'candidatesSentToComparison' => 100,
-        ];
-
-        $html = $this->renderHtml($analysis);
-
-        self::assertStringContainsString('200 result occurrences returned by Drupal.org.', $html);
-        self::assertStringContainsString('150 unique candidate projects discovered.', $html);
-        self::assertStringContainsString('23 candidates were found by more than one search query.', $html);
-        self::assertStringContainsString(
-            'The top 100 candidates after Weighted Reciprocal Rank Fusion were available to the semantic comparison stage.',
-            $html,
-        );
-        self::assertStringNotContainsString(
-            'All discovered candidates were available to the semantic comparison stage.',
-            $html,
-        );
-    }
-
-    public function testRendersCoreCompatibilitySeparatelyFromFunctionalAssessment(): void
-    {
-        $analysis = self::completeAnalysis();
-        $analysis['core'] = [
-            'runtimeVersion' => '11.4.8',
-            'targetMajor' => 11,
-        ];
-        $analysis['candidateCompatibility'] = [
-            'profiles' => [
-                'status' => 'outdated',
-                'targetCoreVersion' => '11.4.8',
-                'targetCoreMajor' => 11,
-                'supportedCoreMajors' => [10],
-                'latestRelevantRelease' => '1.0.0',
-                'declaredCompatibility' => ['^10'],
-            ],
-        ];
         $analysis['comparison']['candidates'][0]['assessment'] = 'likely_duplicate';
 
         $html = $this->renderHtml($analysis);
 
-        self::assertStringContainsString('Runtime</dt><dd>Drupal 11.4.8', $html);
-        self::assertStringContainsString('Target major</dt><dd>Drupal 11', $html);
-        self::assertStringContainsString('Outdated for Drupal 11', $html);
-        self::assertStringContainsString('status-badge warning">Outdated for Drupal 11</span>', $html);
-        self::assertStringContainsString('Latest verified core support:</strong> Drupal 10', $html);
-        self::assertStringContainsString('Contribution consideration', $html);
-        self::assertStringContainsString('final functional-overlap assessment is performed separately', $html);
-
-        $analysis['candidateCompatibility']['profiles']['status'] = 'compatible';
-        $analysis['candidateCompatibility']['profiles']['supportedCoreMajors'] = [11];
-        $compatibleHtml = $this->renderHtml($analysis);
-        self::assertStringContainsString('status-badge success">Compatible with Drupal 11</span>', $compatibleHtml);
+        self::assertStringNotContainsString('Target Drupal core', $html);
+        self::assertStringNotContainsString('Runtime</dt><dd>Drupal 11.4.8', $html);
+        self::assertStringNotContainsString('Target major</dt><dd>Drupal 11', $html);
+        self::assertStringNotContainsString('Core version requirement</dt><dd>^11', $html);
+        self::assertStringNotContainsString('Outdated for Drupal 11', $html);
+        self::assertStringNotContainsString('Core compatibility', $html);
+        self::assertStringNotContainsString('Latest verified core support', $html);
+        self::assertStringNotContainsString('Consider contributing core compatibility before creating a new project.', $html);
+        self::assertStringNotContainsString('final functional-overlap assessment is performed separately', $html);
     }
 
     public function testRendersReadyAdvisoryNotesWithoutNeedsChangesLabel(): void
@@ -461,7 +410,7 @@ final class ModuleReviewPdfReportWriterTest extends TestCase
     /**
      * @return array<string, mixed>
      */
-    private static function analysisWithNullTokenUsage(): array
+    private static function analysisWithTechnicalMetadata(): array
     {
         $analysis = self::completeAnalysis();
         $analysis['ai']['review']['tokenUsage'] = [

@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace mglaman\DrupalOrg\Tests\Command\Project;
 
 use mglaman\DrupalOrg\Client;
+use mglaman\DrupalOrg\Project\ModuleContext;
+use mglaman\DrupalOrg\Project\ModuleInfo;
+use mglaman\DrupalOrg\Project\PreparedModuleSource;
+use mglaman\DrupalOrg\Project\ResolvedModule;
 use mglaman\DrupalOrgCli\Command\Project\ModuleReviewWorkflow;
 use mglaman\DrupalOrgCli\Command\Project\ModuleReviewWorkflowResult;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -86,8 +90,22 @@ final class ModuleReviewWorkflowTest extends TestCase
         self::assertInstanceOf(ModuleReviewWorkflowResult::class, $result);
         self::assertSame(1, $state->analyzeCalls);
         self::assertSame(1, $state->pdfCalls);
-        self::assertStringContainsString('Assessment: Candidate with changes', $display);
+        self::assertStringContainsString('Assessment           CANDIDATE WITH CHANGES', $display);
         self::assertStringContainsString('Full report:', $display);
+    }
+
+    public function testCandidateAssessmentDefaultsToContinuePublishing(): void
+    {
+        [$result, $state, $display] = $this->runWorkflow(
+            self::runtime(),
+            self::availableAiContext(),
+            self::completeReviewResult('candidate'),
+            "y\n\n",
+        );
+
+        self::assertTrue($result->continuePublishing);
+        self::assertSame(1, $state->analyzeCalls);
+        self::assertStringContainsString('Continue with project publishing? [Y/n]', $display);
     }
 
     public function testNotCandidateAssessmentStillAllowsPublishingDecision(): void
@@ -100,7 +118,7 @@ final class ModuleReviewWorkflowTest extends TestCase
         );
 
         self::assertTrue($result->continuePublishing);
-        self::assertStringContainsString('Assessment: Not a candidate yet', $display);
+        self::assertStringContainsString('Assessment           NOT A CANDIDATE YET', $display);
         self::assertStringContainsString('Continue with project publishing? [y/N]', $display);
     }
 
@@ -134,9 +152,9 @@ final class ModuleReviewWorkflowTest extends TestCase
         self::assertTrue($result->continuePublishing);
         self::assertSame(1, $state->analyzeCalls);
         self::assertNotNull($state->analyzePreparedSource);
-        self::assertSame('selected', $state->analyzePreparedSource['coverage']['mode']);
-        self::assertLessThanOrEqual(128 * 1024, $state->analyzePreparedSource['totalBytes']);
-        self::assertStringContainsString('128 KiB — Recommended', $display);
+        self::assertSame('selected', $state->analyzePreparedSource->coverage->mode);
+        self::assertLessThanOrEqual(128 * 1024, $state->analyzePreparedSource->totalBytes);
+        self::assertStringContainsString('128 KiB  Recommended · lowest token usage', $display);
         self::assertStringContainsString('Cancel AI review', $display);
     }
 
@@ -153,8 +171,8 @@ final class ModuleReviewWorkflowTest extends TestCase
         );
 
         self::assertTrue($result->continuePublishing);
-        self::assertSame('full', $state->analyzePreparedSource['coverage']['mode']);
-        self::assertStringContainsString('Source mode: Full module.', $display);
+        self::assertSame('full', $state->analyzePreparedSource->coverage->mode);
+        self::assertStringContainsString('✓ Preparing module source', $display);
         self::assertStringNotContainsString('Choose how much source', $display);
     }
 
@@ -171,7 +189,7 @@ final class ModuleReviewWorkflowTest extends TestCase
         );
 
         self::assertTrue($result->continuePublishing);
-        self::assertSame(256 * 1024, $state->analyzePreparedSource['coverage']['requestedBudgetBytes']);
+        self::assertSame(256 * 1024, $state->analyzePreparedSource->coverage->requestedBudgetBytes);
         self::assertStringContainsString('  2. 256 KiB', $display);
     }
 
@@ -188,8 +206,8 @@ final class ModuleReviewWorkflowTest extends TestCase
         );
 
         self::assertTrue($result->continuePublishing);
-        self::assertSame('full', $state->analyzePreparedSource['coverage']['mode']);
-        self::assertGreaterThan(512 * 1024, $state->analyzePreparedSource['totalBytes']);
+        self::assertSame('full', $state->analyzePreparedSource->coverage->mode);
+        self::assertGreaterThan(512 * 1024, $state->analyzePreparedSource->totalBytes);
     }
 
     public function testSourceBudgetSelectionCanBeCancelled(): void
@@ -241,8 +259,8 @@ final class ModuleReviewWorkflowTest extends TestCase
 
         self::assertFalse($result->continuePublishing);
         self::assertSame(1, $state->pdfCalls);
-        self::assertStringContainsString('Could not generate the PDF review report.', $display);
-        self::assertStringContainsString('Assessment: Candidate with changes', $display);
+        self::assertStringContainsString('PDF report could not be generated.', $display);
+        self::assertStringContainsString('Assessment           CANDIDATE WITH CHANGES', $display);
     }
 
     public function testPartialTokenUsageIsRenderedAsUnavailable(): void
@@ -258,10 +276,7 @@ final class ModuleReviewWorkflowTest extends TestCase
             "y\nn\n",
         );
 
-        self::assertStringContainsString(
-            'Tokens used: input 300, output unavailable, total unavailable',
-            $display,
-        );
+        self::assertStringNotContainsString('Tokens:', $display);
     }
 
     /**
@@ -288,7 +303,7 @@ final class ModuleReviewWorkflowTest extends TestCase
             public int $analyzeCalls = 0;
             public int $pdfCalls = 0;
             /** @var array<string, mixed>|null */
-            public ?array $analyzePreparedSource = null;
+            public PreparedModuleSource|array|null $analyzePreparedSource = null;
         };
         $sourceFiles ??= self::sourceFiles(20);
         $workflow = new ModuleReviewWorkflow(
@@ -322,7 +337,7 @@ final class ModuleReviewWorkflowTest extends TestCase
                 array $resolvedRuntime,
                 ?callable $progress,
                 ?string $humanName,
-                ?array $preparedSource,
+                PreparedModuleSource|array|null $preparedSource,
             ) use (
                 $state,
                 $analysisResult,
@@ -366,7 +381,7 @@ final class ModuleReviewWorkflowTest extends TestCase
         $input->setInteractive(true);
         $input->setStream(self::inputStream($inputContents));
         $output = new BufferedOutput();
-        $result = $workflow->run($input, $output, new QuestionHelper(), self::module(), self::moduleInfo());
+        $result = $workflow->run($input, $output, new QuestionHelper(), self::module());
 
         return [$result, $state, $output->fetch()];
     }
@@ -383,22 +398,18 @@ final class ModuleReviewWorkflowTest extends TestCase
         return ['aiEnabled' => true, 'providerId' => 'local-provider', 'modelId' => 'local-model'];
     }
 
-    /** @return array{resolvedPath: string, moduleName: string, infoFile: string, projectRoot: ?string, webRoot: ?string} */
-    private static function module(): array
+    private static function module(): ModuleContext
     {
-        return [
-            'resolvedPath' => '/tmp/example',
-            'moduleName' => 'example',
-            'infoFile' => '/tmp/example/example.info.yml',
-            'projectRoot' => '/tmp',
-            'webRoot' => 'web',
-        ];
-    }
-
-    /** @return array{name: string, type: string, coreVersionRequirement: string, dependencies: list<string>} */
-    private static function moduleInfo(): array
-    {
-        return ['name' => 'Example', 'type' => 'module', 'coreVersionRequirement' => '^11', 'dependencies' => []];
+        return new ModuleContext(
+            new ResolvedModule(
+                '/tmp/example',
+                'example',
+                '/tmp/example/example.info.yml',
+                '/tmp',
+                'web',
+            ),
+            new ModuleInfo('Example', 'module', '^11', []),
+        );
     }
 
     /** @return list<array{path: string, bytes: int, content: string}> */

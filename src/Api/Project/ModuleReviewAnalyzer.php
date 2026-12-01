@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 namespace mglaman\DrupalOrg\Project;
 
+use GuzzleHttp\Promise\Utils;
+
 final class ModuleReviewAnalyzer
 {
     private const SEARCH_LIMIT = 20;
 
-    private const MAXIMUM_RANKED_CANDIDATES = 100;
+    /** Keep a broad ranked pool so compatibility filtering cannot hide later matches. */
+    private const PREFILTER_CANDIDATES = 40;
+
+    private const MAXIMUM_COMPARISON_CANDIDATES = 20;
+
+    private const SEARCH_CONCURRENCY = 4;
 
     /**
      * @var array<string, string>
@@ -26,7 +33,6 @@ final class ModuleReviewAnalyzer
         'comparison_ai' => 'The module review comparison could not be completed by Drupal AI.',
         'comparison_validation' => 'The Drupal AI module comparison result was invalid.',
         'assessment' => 'The module contribution assessment could not be completed.',
-        'core_version' => 'The Drupal runtime core version could not be determined.',
         'compatibility' => 'Drupal.org core compatibility could not be verified for one or more candidates.',
     ];
 
@@ -41,7 +47,6 @@ final class ModuleReviewAnalyzer
         private readonly ModuleReviewComparisonPromptBuilder $comparisonPromptBuilder,
         private readonly ModuleReviewComparisonResultValidator $comparisonValidator,
         private readonly ModuleContributionAssessmentResolver $assessmentResolver,
-        private readonly ?DrupalCoreVersionInspector $coreVersionInspector = null,
         private readonly ?DrupalOrgProjectCompatibilityResolver $compatibilityResolver = null,
     ) {
     }
@@ -52,25 +57,9 @@ final class ModuleReviewAnalyzer
      * The caller may subsequently replace the files and coverage metadata with
      * a relevance-selected subset before passing the result to analyze().
      *
-     * @return array{
-     *     files: list<array{path: string, bytes: int, content: string}>,
-     *     skipped: list<array{path: string, reason: string}>,
-     *     totalBytes: int,
-     *     redactions: list<array{path: string, line: int, type: string}>,
-     *     coverage: array{
-     *         mode: 'full'|'selected',
-     *         requestedBudgetBytes: ?int,
-     *         eligibleFiles: int,
-     *         eligibleBytes: int,
-     *         selectedFiles: int,
-     *         selectedBytes: int,
-     *         omittedFiles: int,
-     *         omittedBytes: int,
-     *         omittedBreakdown: array<string, int>
-     *     }
-     * }
+     * @return PreparedModuleSource
      */
-    public function prepareSource(string $modulePath): array
+    public function prepareSource(string $modulePath): PreparedModuleSource
     {
         $collection = $this->collector->collect($modulePath);
 
@@ -83,36 +72,20 @@ final class ModuleReviewAnalyzer
      *     skipped: list<array{path: string, reason: string}>
      * } $collection
      *
-     * @return array{
-     *     files: list<array{path: string, bytes: int, content: string}>,
-     *     skipped: list<array{path: string, reason: string}>,
-     *     totalBytes: int,
-     *     redactions: list<array{path: string, line: int, type: string}>,
-     *     coverage: array{
-     *         mode: 'full'|'selected',
-     *         requestedBudgetBytes: ?int,
-     *         eligibleFiles: int,
-     *         eligibleBytes: int,
-     *         selectedFiles: int,
-     *         selectedBytes: int,
-     *         omittedFiles: int,
-     *         omittedBytes: int,
-     *         omittedBreakdown: array<string, int>
-     *     }
-     * }
+     * @return PreparedModuleSource
      */
-    private function prepareSourceFromCollection(array $collection): array
+    private function prepareSourceFromCollection(array $collection): PreparedModuleSource
     {
         $sanitized = $this->sanitizer->sanitize($collection['files']);
         $selection = (new ModuleReviewSourceSelector())->select($sanitized['files']);
 
-        return [
-            'files' => $selection['files'],
-            'skipped' => $collection['skipped'],
-            'totalBytes' => $selection['selectedBytes'],
-            'redactions' => $sanitized['redactions'],
-            'coverage' => $selection['coverage'],
-        ];
+        return new PreparedModuleSource(
+            files: $selection['files'],
+            skipped: $collection['skipped'],
+            totalBytes: $selection['selectedBytes'],
+            redactions: $sanitized['redactions'],
+            coverage: SourceCoverage::fromArray($selection['coverage']),
+        );
     }
 
     /**
@@ -126,15 +99,10 @@ final class ModuleReviewAnalyzer
      *     workingDirectory: string,
      *     command: list<string>
      * } $runtime
-     * @param array{
-     *     files: list<array{path: string, bytes: int, content: string}>,
-     *     skipped: list<array{path: string, reason: string}>,
-     *     totalBytes: int,
-     *     redactions: list<array{path: string, line: int, type: string}>,
-     *     coverage: array<string, mixed>
-     * }|null $preparedSource
+     * @param PreparedModuleSource|array<string, mixed>|null $preparedSource
+     * @param string|null $coreVersionRequirement Source of truth from .info.yml.
      *
-     * @return array<string, mixed>
+     * @return ModuleReviewResult
      */
     public function analyze(
         string $modulePath,
@@ -142,8 +110,9 @@ final class ModuleReviewAnalyzer
         array $runtime,
         ?callable $progress = null,
         ?string $humanName = null,
-        ?array $preparedSource = null,
-    ): array {
+        PreparedModuleSource|array|null $preparedSource = null,
+        ?string $coreVersionRequirement = null,
+    ): ModuleReviewResult {
         $module = [
             'machineName' => $machineName,
             'path' => $modulePath,
@@ -153,6 +122,10 @@ final class ModuleReviewAnalyzer
             'review' => null,
             'comparison' => null,
         ];
+
+        if (is_array($preparedSource)) {
+            $preparedSource = PreparedModuleSource::fromArray($preparedSource);
+        }
 
         if ($preparedSource === null) {
             try {
@@ -168,15 +141,15 @@ final class ModuleReviewAnalyzer
         }
 
         $sanitizedCollection = [
-            'files' => $preparedSource['files'],
-            'skipped' => $preparedSource['skipped'],
-            'totalBytes' => $preparedSource['totalBytes'],
-            'coverage' => $preparedSource['coverage'],
+            'files' => $preparedSource->files,
+            'skipped' => $preparedSource->skipped,
+            'totalBytes' => $preparedSource->totalBytes,
+            'coverage' => $preparedSource->coverage->toArray(),
         ];
         $source['files'] = count($sanitizedCollection['files']);
         $source['bytes'] = $sanitizedCollection['totalBytes'];
         $source['skipped'] = $sanitizedCollection['skipped'];
-        $source['redactions'] = $preparedSource['redactions'];
+        $source['redactions'] = $preparedSource->redactions;
         $source['coverage'] = $sanitizedCollection['coverage'];
         $this->emitProgress($progress, 'source_prepared', [
             'files' => count($sanitizedCollection['files']),
@@ -233,17 +206,20 @@ final class ModuleReviewAnalyzer
         $searchTotal = count($searchPlan);
         $this->emitProgress($progress, 'project_search_started', ['total' => $searchTotal]);
         $searchCurrent = 0;
-        foreach ($searchPlan as $searchItem) {
-            $term = $searchItem['term'];
-            $type = $searchItem['type'];
+        foreach (array_chunk($searchPlan, self::SEARCH_CONCURRENCY) as $searchBatch) {
+            $promises = [];
+            foreach ($searchBatch as $searchItem) {
+                $promises[] = $this->projectSearch->searchAsync($searchItem['term'], self::SEARCH_LIMIT, 0);
+            }
             try {
-                $projects = $this->projectSearch->search($term, self::SEARCH_LIMIT, 0);
-            } catch (\RuntimeException) {
+                $settled = Utils::settle($promises)->wait();
+            } catch (\Throwable) {
+                $failedItem = $searchBatch[0];
                 $this->emitProgress($progress, 'project_search_failed', [
                     'current' => $searchCurrent + 1,
                     'total' => $searchTotal,
-                    'term' => $term,
-                    'type' => $type,
+                    'term' => $failedItem['term'],
+                    'type' => $failedItem['type'],
                 ]);
                 return $this->incomplete(
                     $module,
@@ -257,37 +233,63 @@ final class ModuleReviewAnalyzer
                 );
             }
 
-            ++$searchCurrent;
-            $searches[] = [
-                'type' => $type,
-                'term' => $term,
-                'results' => $projects,
-            ];
-            $ranking = [
-                'term' => $term,
-                'projects' => $projects,
-            ];
-            if (in_array($type, ['name', 'core', 'functional'], true)) {
-                $primaryRankings[] = $ranking;
-            } else {
-                $secondaryRankings[] = $ranking;
+            foreach ($settled as $index => $result) {
+                $searchItem = $searchBatch[$index];
+                $term = $searchItem['term'];
+                $type = $searchItem['type'];
+                if ($result['state'] !== 'fulfilled') {
+                    $this->emitProgress($progress, 'project_search_failed', [
+                        'current' => $searchCurrent + 1,
+                        'total' => $searchTotal,
+                        'term' => $term,
+                        'type' => $type,
+                    ]);
+                    return $this->incomplete(
+                        $module,
+                        $source,
+                        $review,
+                        $searches,
+                        [],
+                        null,
+                        $ai,
+                        'project_search',
+                    );
+                }
+
+                /** @var list<array{machineName: string, title: string, description: string, url: string}> $projects */
+                $projects = $result['value'];
+                ++$searchCurrent;
+                $searches[] = [
+                    'type' => $type,
+                    'term' => $term,
+                    'results' => $projects,
+                ];
+                $ranking = [
+                    'term' => $term,
+                    'projects' => $projects,
+                ];
+                if (in_array($type, ['name', 'core', 'functional'], true)) {
+                    $primaryRankings[] = $ranking;
+                } else {
+                    $secondaryRankings[] = $ranking;
+                }
+                $this->emitProgress($progress, 'project_search_progress', [
+                    'current' => $searchCurrent,
+                    'total' => $searchTotal,
+                    'term' => $term,
+                    'type' => $type,
+                ]);
             }
-            $this->emitProgress($progress, 'project_search_progress', [
-                'current' => $searchCurrent,
-                'total' => $searchTotal,
-                'term' => $term,
-                'type' => $type,
-            ]);
         }
         $this->emitProgress($progress, 'project_search_completed', [
             'total' => $searchTotal,
         ]);
 
         try {
-            $candidates = $this->candidateRanker->rank(
+            $prefilterCandidates = $this->candidateRanker->rank(
                 $primaryRankings,
                 $secondaryRankings,
-                self::MAXIMUM_RANKED_CANDIDATES,
+                self::PREFILTER_CANDIDATES,
             );
         } catch (\RuntimeException) {
             return $this->incomplete(
@@ -302,8 +304,98 @@ final class ModuleReviewAnalyzer
             );
         }
         $this->emitProgress($progress, 'candidate_ranking_completed', [
-            'candidateCount' => count($candidates),
+            'candidateCount' => count($prefilterCandidates),
         ]);
+
+        $compatibilityLimitations = [];
+        $excludedByCore = 0;
+        $unknownCoreCompatibility = 0;
+        $candidates = $prefilterCandidates;
+        if ($this->compatibilityResolver !== null && $coreVersionRequirement !== null) {
+            try {
+                $localCoreMajors = DrupalCoreVersionRequirement::supportedMajors($coreVersionRequirement);
+                $compatibilityTotal = count($prefilterCandidates);
+                $this->emitProgress($progress, 'compatibility_started', [
+                    'current' => 0,
+                    'total' => $compatibilityTotal,
+                ]);
+                $compatibilities = $this->compatibilityResolver->resolveMany(
+                    array_values(array_map(
+                        static fn (array $candidate): string => $candidate['machineName'],
+                        $prefilterCandidates,
+                    )),
+                    $localCoreMajors,
+                );
+                $candidates = [];
+                foreach ($prefilterCandidates as $index => $candidate) {
+                    $compatibility = $compatibilities[$candidate['machineName']]
+                        ?? $this->compatibilityResolver->unknown();
+                    $status = $compatibility['status'];
+                    if ($status === 'compatible' || $status === 'unknown') {
+                        $candidates[] = $candidate;
+                    } else {
+                        ++$excludedByCore;
+                    }
+                    if ($status === 'unknown') {
+                        ++$unknownCoreCompatibility;
+                    }
+                    $this->emitProgress($progress, 'compatibility_progress', [
+                        'current' => $index + 1,
+                        'total' => $compatibilityTotal,
+                        'machineName' => $candidate['machineName'],
+                    ]);
+                }
+                $this->emitProgress($progress, 'compatibility_completed', [
+                    'current' => $compatibilityTotal,
+                    'total' => $compatibilityTotal,
+                ]);
+                if ($unknownCoreCompatibility > 0) {
+                    $compatibilityLimitations[] = [
+                        'stage' => 'compatibility',
+                        'message' => self::LIMITATION_MESSAGES['compatibility'],
+                    ];
+                }
+            } catch (\InvalidArgumentException) {
+                // An invalid module requirement must not discard possible matches.
+                // Keep the broad pool and record the limitation for the report.
+                $unknownCoreCompatibility = count($prefilterCandidates);
+                $compatibilityLimitations[] = [
+                    'stage' => 'compatibility',
+                    'message' => self::LIMITATION_MESSAGES['compatibility'],
+                ];
+            }
+        }
+        $candidates = array_slice($candidates, 0, self::MAXIMUM_COMPARISON_CANDIDATES);
+        $discovery = $this->discoveryMetadata(
+            $searches,
+            $candidates,
+            count($prefilterCandidates),
+            $excludedByCore,
+            $unknownCoreCompatibility,
+        );
+
+        if ($candidates === []) {
+            $comparison = [
+                'verdict' => 'no_clear_duplicate',
+                'confidence' => 1.0,
+                'summary' => 'No functionally relevant Drupal.org projects compatible with the module\'s supported Drupal core versions were found.',
+                'candidates' => [],
+            ];
+            $assessment = $this->assessmentResolver->resolve($review, $comparison);
+
+            return $this->completeWithoutCandidates(
+                $module,
+                $source,
+                $review,
+                $searches,
+                $comparison,
+                $assessment,
+                $ai,
+                $progress,
+                $discovery,
+                $compatibilityLimitations,
+            );
+        }
 
         try {
             $comparisonPrompt = $this->comparisonPromptBuilder->build($review, $candidates);
@@ -351,7 +443,7 @@ final class ModuleReviewAnalyzer
 
         $ai['comparison'] = $this->aiMetadata($comparisonAi);
         try {
-            $comparison = $this->comparisonValidator->validate($comparisonAi['result'], $candidates);
+            $comparison = $this->comparisonValidator->validate($comparisonAi['result'], $candidates)->toArray();
         } catch (\RuntimeException) {
             return $this->incomplete(
                 $module,
@@ -384,71 +476,6 @@ final class ModuleReviewAnalyzer
             'status' => $assessment['status'],
         ]);
 
-        $core = [
-            'runtimeVersion' => null,
-            'targetMajor' => null,
-        ];
-        $compatibility = [];
-        $compatibilityLimitations = [];
-        if ($this->coreVersionInspector !== null) {
-            $this->emitProgress($progress, 'core_version_started');
-            try {
-                $inspectedCore = $this->coreVersionInspector->inspect($runtime);
-                if ($inspectedCore !== null) {
-                    $core = [
-                        'runtimeVersion' => $inspectedCore['version'],
-                        'targetMajor' => $inspectedCore['major'],
-                    ];
-                } else {
-                    $compatibilityLimitations[] = [
-                        'stage' => 'core_version',
-                        'message' => self::LIMITATION_MESSAGES['core_version'],
-                    ];
-                }
-            } catch (\Throwable) {
-                $compatibilityLimitations[] = [
-                    'stage' => 'core_version',
-                    'message' => self::LIMITATION_MESSAGES['core_version'],
-                ];
-            }
-            $this->emitProgress($progress, 'core_version_completed', $core);
-        }
-
-        if ($this->compatibilityResolver !== null) {
-            $comparisonCandidates = $comparison['candidates'];
-            $compatibilityTotal = count($comparisonCandidates);
-            $this->emitProgress($progress, 'compatibility_started', [
-                'current' => 0,
-                'total' => $compatibilityTotal,
-            ]);
-            $compatibilityCurrent = 0;
-            foreach ($comparisonCandidates as $comparisonCandidate) {
-                $candidateMachineName = $comparisonCandidate['machine_name'];
-                try {
-                    $compatibility[$candidateMachineName] = $this->compatibilityResolver->resolve(
-                        $candidateMachineName,
-                        $core,
-                    );
-                } catch (\Throwable) {
-                    $compatibility[$candidateMachineName] = $this->compatibilityResolver->unknown($core);
-                    $compatibilityLimitations[] = [
-                        'stage' => 'compatibility',
-                        'message' => self::LIMITATION_MESSAGES['compatibility'],
-                    ];
-                }
-                ++$compatibilityCurrent;
-                $this->emitProgress($progress, 'compatibility_progress', [
-                    'current' => $compatibilityCurrent,
-                    'total' => $compatibilityTotal,
-                    'machineName' => $candidateMachineName,
-                ]);
-            }
-            $this->emitProgress($progress, 'compatibility_completed', [
-                'current' => $compatibilityCurrent,
-                'total' => $compatibilityTotal,
-            ]);
-        }
-
         $result = [
             'complete' => true,
             'module' => $module,
@@ -456,11 +483,9 @@ final class ModuleReviewAnalyzer
             'review' => $review,
             'searches' => $searches,
             'candidates' => $candidates,
-            'discovery' => $this->discoveryMetadata($searches, $candidates),
+            'discovery' => $discovery,
             'comparison' => $comparison,
             'assessment' => $assessment,
-            'core' => $core,
-            'candidateCompatibility' => $compatibility,
             'ai' => $ai,
             'limitations' => $compatibilityLimitations,
         ];
@@ -468,7 +493,55 @@ final class ModuleReviewAnalyzer
             'complete' => true,
         ]);
 
-        return $result;
+        return ModuleReviewResult::fromArray($result);
+    }
+
+    /**
+     * @param array<string, mixed> $module
+     * @param array<string, mixed> $source
+     * @param array<string, mixed> $review
+     * @param list<array<string, mixed>> $searches
+     * @param array<string, mixed> $comparison
+     * @param array<string, mixed> $assessment
+     * @param array<string, mixed> $ai
+     * @param array<string, mixed> $discovery
+     * @param list<array{stage: string, message: string}> $limitations
+     *
+     * @return ModuleReviewResult
+     */
+    private function completeWithoutCandidates(
+        array $module,
+        array $source,
+        array $review,
+        array $searches,
+        array $comparison,
+        array $assessment,
+        array $ai,
+        ?callable $progress,
+        array $discovery,
+        array $limitations = [],
+    ): ModuleReviewResult {
+        $result = [
+            'complete' => true,
+            'module' => $module,
+            'source' => $source,
+            'review' => $review,
+            'searches' => $searches,
+            'candidates' => [],
+            'discovery' => $discovery,
+            'comparison' => $comparison,
+            'assessment' => $assessment,
+            'ai' => $ai,
+            'limitations' => $limitations,
+        ];
+        $this->emitProgress($progress, 'assessment_completed', [
+            'status' => $assessment['status'],
+        ]);
+        $this->emitProgress($progress, 'analysis_completed', [
+            'complete' => true,
+        ]);
+
+        return ModuleReviewResult::fromArray($result);
     }
 
     /**
@@ -480,7 +553,7 @@ final class ModuleReviewAnalyzer
      * @param array<string, mixed>|null $comparison
      * @param array<string, mixed> $ai
      *
-     * @return array<string, mixed>
+     * @return ModuleReviewResult
      */
     private function incomplete(
         array $module,
@@ -491,8 +564,8 @@ final class ModuleReviewAnalyzer
         ?array $comparison,
         array $ai,
         string $stage,
-    ): array {
-        return [
+    ): ModuleReviewResult {
+        return ModuleReviewResult::fromArray([
             'complete' => false,
             'module' => $module,
             'source' => $source,
@@ -509,7 +582,7 @@ final class ModuleReviewAnalyzer
                     'message' => self::LIMITATION_MESSAGES[$stage],
                 ],
             ],
-        ];
+        ]);
     }
 
     /**
@@ -551,11 +624,19 @@ final class ModuleReviewAnalyzer
      *     rawResultOccurrences: int,
      *     uniqueCandidatesDiscovered: int,
      *     multiQueryCandidates: int,
-     *     candidatesSentToComparison: int
+     *     candidatesSentToComparison: int,
+     *     candidatesRankedBeforeCoreFilter: int,
+     *     candidatesExcludedByCore: int,
+     *     candidatesWithUnknownCoreCompatibility: int
      * }
      */
-    private function discoveryMetadata(array $searches, array $candidates): array
-    {
+    private function discoveryMetadata(
+        array $searches,
+        array $candidates,
+        ?int $rankedBeforeCoreFilter = null,
+        int $excludedByCore = 0,
+        int $unknownCoreCompatibility = 0,
+    ): array {
         $rawResultOccurrences = 0;
         $queriesByCandidate = [];
 
@@ -595,6 +676,9 @@ final class ModuleReviewAnalyzer
             'uniqueCandidatesDiscovered' => count($queriesByCandidate),
             'multiQueryCandidates' => $multiQueryCandidates,
             'candidatesSentToComparison' => count($candidates),
+            'candidatesRankedBeforeCoreFilter' => $rankedBeforeCoreFilter ?? count($candidates),
+            'candidatesExcludedByCore' => $excludedByCore,
+            'candidatesWithUnknownCoreCompatibility' => $unknownCoreCompatibility,
         ];
     }
 
