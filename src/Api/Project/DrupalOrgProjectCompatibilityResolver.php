@@ -94,7 +94,7 @@ final class DrupalOrgProjectCompatibilityResolver
             $settled = Utils::settle($promises)->wait();
             foreach ($batch as $machineName) {
                 $result = $settled[$machineName] ?? null;
-                if (!is_array($result) || ($result['state'] ?? null) !== 'fulfilled') {
+                if (!is_array($result) || $result['state'] !== 'fulfilled') {
                     $resolved[$machineName] = $this->unknown();
                     continue;
                 }

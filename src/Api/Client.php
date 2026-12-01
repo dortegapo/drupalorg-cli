@@ -2,7 +2,7 @@
 
 namespace mglaman\DrupalOrg;
 
-use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\HandlerStack;
 use GuzzleRetry\GuzzleRetryMiddleware;
 use mglaman\DrupalOrg\Entity\File;
@@ -25,7 +25,7 @@ class Client
     public const API_URL = 'https://www.drupal.org/api-d7/';
 
     /**
-     * @param \GuzzleHttp\HandlerStack|null $handler
+     * @param \GuzzleHttp\HandlerStack<mixed>|null $handler
      *   Tests pass a stack built around a MockHandler so they can assert on the
      *   requests this client sends. Production callers pass nothing.
      */
@@ -131,8 +131,8 @@ class Client
                 ),
                 $fresh,
             );
-        } catch (RequestException $exception) {
-            if ($exception->getResponse()?->getStatusCode() === 404) {
+        } catch (BadResponseException $exception) {
+            if ($exception->getResponse()->getStatusCode() === 404) {
                 return null;
             }
 
